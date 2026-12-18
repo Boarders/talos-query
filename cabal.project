@@ -1,0 +1,11 @@
+with-compiler: ghc-10.0.1-rc1
+optimization: 2
+allow-newer: *
+
+packages:
+  .
+  ../talos-csv
+  ../json_simd
+
+package hashable
+  ghc-options: -package ghc-bignum

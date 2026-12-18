@@ -1,0 +1,1305 @@
+{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE MagicHash #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE UnboxedSums #-}
+{-# LANGUAGE UnboxedTuples #-}
+
+-- | 4,096-row columnar batch representation ('BatchFrame') with late
+-- materialization and packed bitmask selection ('Mask').
+--
+-- Unifies three backing sources behind one vectorized columnar engine:
+--
+-- * 'CsvBatchSource': zero-copy slice of rows from @talos-csv@'s 'PaddedBuffer'
+--   + 'CsvIndex'. Predicates evaluate directly on raw @ByteArray#@ slices
+--   across active bits of 'bfActive' via @TZCNT@, producing 512-byte 'Mask's
+--   with zero 'T.Text' allocation.
+-- * 'NdjsonBatchSource': slice of documents from @talos@'s single-scan
+--   'StructuralIndex', decoding only requested fields/paths into dense arrays.
+-- * 'MemBatchSource': pure in-memory columnar table (ideal for testing & small
+--   computed tables).
+module Talos.Query.Batch
+  ( -- * Batch sizing & column storage
+    defaultBatchSize
+  , ColData(..)
+  , BatchSource(..)
+  , BatchFrame(..)
+  , batchHeaders
+    -- * Constructing batches from CSV, NDJSON, and memory
+  , csvToBatches
+  , ndjsonToBatches
+  , memBatch
+    -- * Masked column extraction (late materialization — only active bits!)
+  , readColDouble
+  , readColInt64
+  , readColText
+  , readColBool
+  , readColOptDouble
+  , readColOptInt64
+  , readColOptText
+  , readJsonPathDouble
+  , readJsonPathInt64
+  , readJsonPathText
+    -- * Fast raw-byte predicate -> Mask evaluation (zero Text allocation!)
+  , evalEqTextMask
+  , evalInTextMask
+  , evalPrefixTextMask
+  , evalNonEmptyMask
+  , evalInt64Mask
+  , evalDoubleMask
+  , evalBoolMask
+    -- * Raw CSV cell formatting (for zero-copy pass-through setters!)
+  , csvRowRawCell
+  , csvCellTextAt
+  , csvColIndexOf
+  ) where
+
+import Control.Monad.ST (runST)
+import Data.Bits (countTrailingZeros, shiftL, (.&.), (.|.))
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Short as SBS
+import qualified Data.HashMap.Strict as HM
+import Data.Int (Int64)
+import qualified Data.Talos.Decode as JsonD
+import qualified Data.Talos.Error as JsonE
+import qualified Data.Talos.Internal.Buffer as JBuf
+import qualified Data.Talos.Internal.Scan as JScan
+import qualified Data.Talos.OnDemand as JOD
+import qualified Data.Talos.Query as JQ
+import qualified Data.Talos.Csv.Error as CsvE
+import qualified Data.Talos.Csv.Internal.Buffer as CBuf
+import Data.Talos.Csv.Internal.Field
+  ( decodeFieldText#, eqSliceShort#, hasPrefixSliceShort#, isNullSlice#
+  , prepareField#
+  )
+import Data.Talos.Csv.Internal.Number
+  ( parseBoolSlice#, parseDoubleSlice#, parseInt64Slice# )
+import qualified Data.Talos.Csv.Internal.Scan as CScan
+import qualified Data.Talos.Csv.OnDemand as COD
+import qualified Data.Talos.Csv.Options as COpts
+import Talos.Query.Error (QueryError(..))
+import Talos.Query.Mask
+  ( Mask(..), cmpDoubleEq, cmpInt64Eq, maskAnd, maskFalse, maskNot, maskTrue
+  , maskTest, wordCountFor
+  )
+import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import qualified Data.Vector as V
+import qualified Data.Vector.Mutable as VM
+import qualified Data.Vector.Primitive as VP
+import qualified Data.Vector.Primitive.Mutable as VPM
+import Data.Word (Word64)
+import GHC.Exts
+import GHC.Int (Int64(..))
+
+-- | Default columnar batch size: 4,096 rows = 64 x Word64 = 512 bytes per 'Mask',
+-- 32 KB per unboxed 'Double'/'Int64' column (L1/L2 cache resident!).
+defaultBatchSize :: Int
+defaultBatchSize = 4096
+
+-- | Dense columnar payload for materialized or derived columns.
+data ColData
+  = ColDouble    !(VP.Vector Double)
+  | ColInt64     !(VP.Vector Int64)
+  | ColText      !(V.Vector T.Text)
+  | ColBool      !Mask
+  | ColOptDouble !(VP.Vector Double) !Mask -- ^ Arrow-style values + validity bitmap
+  | ColOptInt64  !(VP.Vector Int64)  !Mask
+  | ColOptText   !(V.Vector (Maybe T.Text))
+  deriving (Show, Eq)
+
+-- | Underlying format-specific backing store for a 'BatchFrame'.
+data BatchSource
+  = CsvBatchSource
+      { cbsOpts    :: !COpts.CsvOptions
+      , cbsBuf     :: !CBuf.PaddedBuffer
+      , cbsIdx     :: !CScan.CsvIndex
+      , cbsHeader  :: !COD.HeaderMap
+      , cbsRowIdxs :: !(VP.Vector Int) -- ^ 0-based row indices into 'cbsIdx'
+      }
+  | NdjsonBatchSource
+      { nbsBuf       :: !JBuf.PaddedBuffer
+      , nbsIdx       :: !JScan.StructuralIndex
+      , nbsDocStarts :: !(VP.Vector Int) -- ^ token indices of each JSON doc in 'nbsIdx'
+      }
+  | MemBatchSource
+      { mbsHeaders :: ![T.Text]
+      , mbsCols    :: !(HM.HashMap T.Text ColData)
+      }
+
+-- | One 4,096-row vectorized batch flowing through the query pipeline.
+data BatchFrame = BatchFrame
+  { bfLen     :: !Int
+  , bfActive  :: !Mask
+  , bfSource  :: !BatchSource
+  , bfDerived :: !(HM.HashMap T.Text ColData)
+  , bfDropped :: !(HM.HashMap T.Text ())
+  }
+
+-- | Return the ordered column names of a 'BatchFrame' (excluding dropped columns,
+-- appending newly added derived columns).
+batchHeaders :: BatchFrame -> [T.Text]
+batchHeaders bf =
+  let base = case bfSource bf of
+        CsvBatchSource _ _ _ hm _ -> V.toList (COD.headerColumns hm)
+        NdjsonBatchSource{}       -> []
+        MemBatchSource hs _       -> hs
+      kept = filter (\h -> not (HM.member h (bfDropped bf))) base
+      baseSet = HM.fromList [(h, ()) | h <- base]
+      added = [k | k <- HM.keys (bfDerived bf), not (HM.member k baseSet), not (HM.member k (bfDropped bf))]
+  in kept ++ added
+
+-- | Build an in-memory 'BatchFrame' from a list of named columns (for tests / REPL).
+memBatch :: Int -> [(T.Text, ColData)] -> BatchFrame
+memBatch n cols = BatchFrame
+  { bfLen     = n
+  , bfActive  = maskTrue n
+  , bfSource  = MemBatchSource (map fst cols) (HM.fromList cols)
+  , bfDerived = HM.empty
+  , bfDropped = HM.empty
+  }
+
+--------------------------------------------------------------------------------
+-- Chunking CSV & NDJSON into 4,096-row BatchFrames
+--------------------------------------------------------------------------------
+
+-- | Index a CSV 'BS.ByteString' once via Stage 1 SIMD and partition its data
+-- rows into 4,096-row 'BatchFrame's.
+csvToBatches :: COpts.CsvOptions -> Int -> BS.ByteString -> Either QueryError [BatchFrame]
+csvToBatches opts bSize bs =
+  let !pb@(CBuf.PaddedBuffer ba (I# rawLen#) _) = CBuf.fromByteStringRaw (COpts.csvStripUtf8Bom opts) bs
+  in case CScan.indexCsvBuffer CScan.defaultBackend (CScan.scanConfigFromOptions True opts) pb of
+       Left err -> Left (CsvSourceError (CsvE.ScanFailure err))
+       Right idx@(CScan.CsvIndex dOffs _ rowEnds (I# nRows#) _) ->
+         case COD.findFirstDataRow opts pb idx 0 of
+           Nothing -> Left (CsvSourceError CsvE.MissingHeader)
+           Just hdrRow ->
+             case COD.parseHeaderRow opts pb idx hdrRow of
+               Left err -> Left (CsvSourceError err)
+               Right hm ->
+                 let !startRow = hdrRow + 1
+                     -- Collect all non-skipped row indices into a flat unboxed vector
+                     !allRows = collectDataRows opts ba dOffs rowEnds rawLen# startRow (I# nRows#)
+                     !total   = VP.length allRows
+                     !step    = max 1 bSize
+                     mkBatches !off
+                       | off >= total = []
+                       | otherwise =
+                           let !len  = min step (total - off)
+                               !slice = VP.slice off len allRows
+                               !src   = CsvBatchSource opts pb idx hm slice
+                               !bf    = BatchFrame len (maskTrue len) src HM.empty HM.empty
+                           in bf : mkBatches (off + len)
+                 in Right (mkBatches 0)
+
+collectDataRows
+  :: COpts.CsvOptions
+  -> ByteArray#
+  -> ByteArray#
+  -> ByteArray#
+  -> Int#
+  -> Int
+  -> Int
+  -> VP.Vector Int
+collectDataRows opts ba dOffs rowEnds rawLen# startRow nRows
+  | startRow >= nRows = VP.empty
+  | otherwise =
+      -- Fast path: when skipBlankLines is False and commentChar is Nothing, every row is kept!
+      if not (COpts.csvSkipBlankLines opts) && COpts.csvCommentChar opts == Nothing
+        then VP.generate (nRows - startRow) (+ startRow)
+        else runST $ do
+          let !cap = nRows - startRow
+          mv <- VPM.unsafeNew cap
+          let go !r !o
+                | r >= nRows = VP.unsafeFreeze (VPM.unsafeSlice 0 o mv)
+                | otherwise  =
+                    let !(I# r#) = r
+                        !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                    in if COD.isSkippedRow# opts ba dOffs dS# nC# rawLen#
+                         then go (r + 1) o
+                         else do
+                           VPM.unsafeWrite mv o r
+                           go (r + 1) (o + 1)
+          go startRow 0
+
+-- | Index an NDJSON 'BS.ByteString' once via @talos@'s Stage 1 SIMD scanner
+-- and partition its documents into 4,096-row 'BatchFrame's.
+ndjsonToBatches :: Int -> BS.ByteString -> Either QueryError [BatchFrame]
+ndjsonToBatches bSize bs
+  | BS.null bs = Right []
+  | otherwise  =
+      let !pb = JBuf.fromByteString bs
+      in case JScan.indexBuffer JScan.defaultBackend pb of
+           Left JsonE.EmptyInput -> Right []
+           Left err              -> Left (JsonSourceError (JsonE.ScanFailure err))
+           Right idx@(JScan.StructuralIndex _ total) ->
+             case collectNdjsonDocStarts pb idx total of
+               Left err -> Left (JsonSourceError err)
+               Right docStarts ->
+                 let !nDocs = VP.length docStarts
+                     !step  = max 1 bSize
+                     mkBatches !off
+                       | off >= nDocs = []
+                       | otherwise =
+                           let !len   = min step (nDocs - off)
+                               !slice = VP.slice off len docStarts
+                               !src   = NdjsonBatchSource pb idx slice
+                               !bf    = BatchFrame len (maskTrue len) src HM.empty HM.empty
+                           in bf : mkBatches (off + len)
+                 in Right (mkBatches 0)
+
+decodeJsonCell :: JOD.Decoder a -> BS.ByteString -> Either JsonE.JsonError a
+decodeJsonCell dec jbs =
+  let !pb = JBuf.fromByteString jbs
+  in case JScan.indexBuffer JScan.defaultBackend pb of
+       Left err  -> Left (JsonE.ScanFailure err)
+       Right idx -> snd <$> JOD.runDecoderAt JOD.defaultMaxDepth pb idx 0 dec
+
+-- | Walk top-level JSON documents in one pass using @talos@'s 'skipValue',
+-- recording each document's starting structural token index.
+collectNdjsonDocStarts
+  :: JBuf.PaddedBuffer
+  -> JScan.StructuralIndex
+  -> Int
+  -> Either JsonE.JsonError (VP.Vector Int)
+collectNdjsonDocStarts pb idx total = go 0 []
+  where
+    go !tok !acc
+      | tok >= total = Right (VP.fromList (reverse acc))
+      | otherwise    =
+          case JOD.runDecoderAt JOD.defaultMaxDepth pb idx tok JOD.skipValue of
+            Left err          -> Left err
+            Right (nextTok, _) -> go nextTok (tok : acc)
+
+--------------------------------------------------------------------------------
+-- CSV column index helper
+--------------------------------------------------------------------------------
+
+{-# INLINE csvColIndexOf #-}
+csvColIndexOf :: COD.HeaderMap -> T.Text -> Either QueryError Int
+csvColIndexOf hm name =
+  case COD.lookupHeader hm name of
+    Nothing  -> Left (MissingField name)
+    Just idx -> Right idx
+
+-- | Look up raw cell bytes for a CSV row (used by zero-copy pass-through setters).
+{-# INLINE csvRowRawCell #-}
+csvRowRawCell :: BatchSource -> Int -> Int -> BS.ByteString
+csvRowRawCell (CsvBatchSource _ pb@(CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ _) _ rowIdxs) rowInBatch (I# colIdx#) =
+  let !(I# r#) = VP.unsafeIndex rowIdxs rowInBatch
+      !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+  in if isTrue# (colIdx# <# 0#) || isTrue# (colIdx# >=# nC#)
+       then BS.empty
+       else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+            in CBuf.sliceToByteString pb (I# s#) (I# e#)
+csvRowRawCell _ _ _ = BS.empty
+
+-- | Decode a single CSV cell as 'T.Text' at @(rowInBatch, colIdx)@.
+{-# INLINE csvCellTextAt #-}
+csvCellTextAt :: BatchSource -> Int -> Int -> Either QueryError T.Text
+csvCellTextAt (CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) _ rowIdxs) rowInBatch (I# colIdx#) =
+  let !(I# r#) = VP.unsafeIndex rowIdxs rowInBatch
+      !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+      !hq# = if hasQ then 1# else 0#
+  in if isTrue# (colIdx# <# 0#) || isTrue# (colIdx# >=# nC#)
+       then Right T.empty
+       else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+            in case decodeFieldText# ba s# e# hq# opts of
+                 (# err | #) -> Left (CsvSourceError err)
+                 (# | t #)   -> Right t
+csvCellTextAt _ _ _ = Right T.empty
+
+--------------------------------------------------------------------------------
+-- Fast Raw-Byte Predicate -> Mask Evaluation (walks ONLY active bits via TZCNT!)
+--------------------------------------------------------------------------------
+
+-- | Evaluate @col == target@ across active rows of a 'BatchFrame', returning a
+-- sub-mask of 'bfActive'. Zero 'T.Text' allocation on CSV sources!
+evalEqTextMask :: T.Text -> T.Text -> BatchFrame -> Either QueryError Mask
+evalEqTextMask colName target bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColText tv) -> Right (evalTextVecMask (== target) (bfActive bf) tv)
+    Just (ColOptText tv) -> Right (evalOptTextVecMask (== target) (bfActive bf) tv)
+    Just _ -> Left (TypeMismatch colName "Expected Text column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
+        I# colIdx# <- csvColIndexOf hm colName
+        let !shortTgt = SBS.toShort (TE.encodeUtf8 target)
+            !hq# = if hasQ then 1# else 0#
+            !(Mask n activeWs) = bfActive bf
+            !nw = VP.length activeWs
+        Right $ Mask n $ VP.generate nw $ \wIdx ->
+          let !base = wIdx `shiftL` 6
+              !w0   = VP.unsafeIndex activeWs wIdx
+              go !w !acc
+                | w == 0    = acc
+                | otherwise =
+                    let !bit = countTrailingZeros w
+                        !(I# r#) = VP.unsafeIndex rowIdxs (base + bit)
+                        !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                        !hit =
+                          if isTrue# (colIdx# >=# nC#)
+                            then False
+                            else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                 in eqSliceShort# shortTgt ba s# e# hq# opts
+                        !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                    in go (w .&. (w - 1)) acc'
+          in go w0 0
+      NdjsonBatchSource pb idx docStarts -> do
+        tv <- extractNdjsonText [colName] (bfActive bf) pb idx docStarts
+        Right (evalTextVecMask (== target) (bfActive bf) tv)
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing            -> Left (MissingField colName)
+        Just (ColText tv)  -> Right (evalTextVecMask (== target) (bfActive bf) tv)
+        Just _             -> Left (TypeMismatch colName "Expected Text column")
+
+-- | Evaluate @col `elem` targets@ across active rows with zero 'T.Text' allocation on CSV.
+evalInTextMask :: T.Text -> [T.Text] -> BatchFrame -> Either QueryError Mask
+evalInTextMask colName targets bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColText tv)    -> Right (evalTextVecMask (`elem` targets) (bfActive bf) tv)
+    Just (ColOptText tv) -> Right (evalOptTextVecMask (`elem` targets) (bfActive bf) tv)
+    Just _               -> Left (TypeMismatch colName "Expected Text column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
+        I# colIdx# <- csvColIndexOf hm colName
+        let !shortTgts = map (SBS.toShort . TE.encodeUtf8) targets
+            !hq# = if hasQ then 1# else 0#
+            !(Mask n activeWs) = bfActive bf
+            !nw = VP.length activeWs
+            matchAny _ _ _ []     = False
+            matchAny ba# s# e# (t:ts) = eqSliceShort# t ba# s# e# hq# opts || matchAny ba# s# e# ts
+        Right $ Mask n $ VP.generate nw $ \wIdx ->
+          let !base = wIdx `shiftL` 6
+              !w0   = VP.unsafeIndex activeWs wIdx
+              go !w !acc
+                | w == 0    = acc
+                | otherwise =
+                    let !bit = countTrailingZeros w
+                        !(I# r#) = VP.unsafeIndex rowIdxs (base + bit)
+                        !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                        !hit =
+                          if isTrue# (colIdx# >=# nC#)
+                            then False
+                            else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                 in matchAny ba s# e# shortTgts
+                        !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                    in go (w .&. (w - 1)) acc'
+          in go w0 0
+      NdjsonBatchSource pb idx docStarts -> do
+        tv <- extractNdjsonText [colName] (bfActive bf) pb idx docStarts
+        Right (evalTextVecMask (`elem` targets) (bfActive bf) tv)
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing           -> Left (MissingField colName)
+        Just (ColText tv) -> Right (evalTextVecMask (`elem` targets) (bfActive bf) tv)
+        Just _            -> Left (TypeMismatch colName "Expected Text column")
+
+-- | Evaluate @prefix `T.isPrefixOf` col@ with zero 'T.Text' allocation on CSV.
+evalPrefixTextMask :: T.Text -> T.Text -> BatchFrame -> Either QueryError Mask
+evalPrefixTextMask colName pfx bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColText tv)    -> Right (evalTextVecMask (pfx `T.isPrefixOf`) (bfActive bf) tv)
+    Just (ColOptText tv) -> Right (evalOptTextVecMask (pfx `T.isPrefixOf`) (bfActive bf) tv)
+    Just _               -> Left (TypeMismatch colName "Expected Text column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
+        I# colIdx# <- csvColIndexOf hm colName
+        let !shortPfx = SBS.toShort (TE.encodeUtf8 pfx)
+            !hq# = if hasQ then 1# else 0#
+            !(Mask n activeWs) = bfActive bf
+            !nw = VP.length activeWs
+        Right $ Mask n $ VP.generate nw $ \wIdx ->
+          let !base = wIdx `shiftL` 6
+              !w0   = VP.unsafeIndex activeWs wIdx
+              go !w !acc
+                | w == 0    = acc
+                | otherwise =
+                    let !bit = countTrailingZeros w
+                        !(I# r#) = VP.unsafeIndex rowIdxs (base + bit)
+                        !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                        !hit =
+                          if isTrue# (colIdx# >=# nC#)
+                            then False
+                            else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                 in hasPrefixSliceShort# shortPfx ba s# e# hq# opts
+                        !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                    in go (w .&. (w - 1)) acc'
+          in go w0 0
+      NdjsonBatchSource pb idx docStarts -> do
+        tv <- extractNdjsonText [colName] (bfActive bf) pb idx docStarts
+        Right (evalTextVecMask (pfx `T.isPrefixOf`) (bfActive bf) tv)
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing           -> Left (MissingField colName)
+        Just (ColText tv) -> Right (evalTextVecMask (pfx `T.isPrefixOf`) (bfActive bf) tv)
+        Just _            -> Left (TypeMismatch colName "Expected Text column")
+
+-- | Evaluate non-null / non-empty check across active rows.
+evalNonEmptyMask :: T.Text -> BatchFrame -> Either QueryError Mask
+evalNonEmptyMask colName bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColOptDouble _ v) -> Right (maskAnd (bfActive bf) v)
+    Just (ColOptInt64  _ v) -> Right (maskAnd (bfActive bf) v)
+    Just (ColOptText tv)    -> Right (evalMaybeVecMask (bfActive bf) tv)
+    Just (ColText tv)       -> Right (evalTextVecMask (not . T.null) (bfActive bf) tv)
+    Just _                  -> Right (bfActive bf)
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs ->
+        case COD.lookupHeader hm colName of
+          Nothing -> Right (maskFalse (bfLen bf))
+          Just (I# colIdx#) ->
+            let !hq# = if hasQ then 1# else 0#
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in Right $ Mask n $ VP.generate nw $ \wIdx ->
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     go !w !acc
+                       | w == 0    = acc
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !(I# r#) = VP.unsafeIndex rowIdxs (base + bit)
+                               !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                               !hit =
+                                 if isTrue# (colIdx# >=# nC#)
+                                   then False
+                                   else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                        in not (isNullSlice# ba s# e# hq# opts)
+                               !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                           in go (w .&. (w - 1)) acc'
+                 in go w0 0
+      NdjsonBatchSource pb idx docStarts -> do
+        tv <- extractNdjsonOptText [colName] (bfActive bf) pb idx docStarts
+        Right (evalMaybeVecMask (bfActive bf) tv)
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing                 -> Right (maskFalse (bfLen bf))
+        Just (ColOptDouble _ v) -> Right (maskAnd (bfActive bf) v)
+        Just (ColOptInt64  _ v) -> Right (maskAnd (bfActive bf) v)
+        Just (ColOptText tv)    -> Right (evalMaybeVecMask (bfActive bf) tv)
+        Just (ColText tv)       -> Right (evalTextVecMask (not . T.null) (bfActive bf) tv)
+        Just _                  -> Right (bfActive bf)
+
+-- | Evaluate an @Int64 -> Bool@ predicate directly on raw CSV bytes across
+-- active bits (zero intermediate 'VP.Vector' allocation!).
+{-# INLINE evalInt64Mask #-}
+evalInt64Mask :: T.Text -> (Int64 -> Bool) -> BatchFrame -> Either QueryError Mask
+evalInt64Mask colName p bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColInt64 v) -> Right (evalPrimVecMask p (bfActive bf) v)
+    Just (ColOptInt64 v valid) -> Right (evalPrimVecMask p (maskAnd (bfActive bf) valid) v)
+    Just _ -> Left (TypeMismatch colName "Expected Int64 column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
+        I# colIdx# <- csvColIndexOf hm colName
+        let !hq# = if hasQ then 1# else 0#
+            !(Mask n activeWs) = bfActive bf
+            !nw = VP.length activeWs
+        Right $ Mask n $ VP.generate nw $ \wIdx ->
+          let !base = wIdx `shiftL` 6
+              !w0   = VP.unsafeIndex activeWs wIdx
+              go !w !acc
+                | w == 0    = acc
+                | otherwise =
+                    let !bit = countTrailingZeros w
+                        !(I# r#) = VP.unsafeIndex rowIdxs (base + bit)
+                        !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                        !hit =
+                          if isTrue# (colIdx# >=# nC#)
+                            then False
+                            else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                 in case prepareField# ba s# e# hq# opts of
+                                      (# _ | #) -> False
+                                      (# | (# inS, inE, _, hasEsc #) #) ->
+                                        if isTrue# (hasEsc /=# 0#)
+                                          then False
+                                          else case parseInt64Slice# ba inS inE of
+                                            (# _ | #)  -> False
+                                            (# | i# #) -> p (I64# i#)
+                        !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                    in go (w .&. (w - 1)) acc'
+          in go w0 0
+      NdjsonBatchSource pb idx docStarts -> do
+        v <- extractNdjsonInt64 [colName] (bfActive bf) pb idx docStarts
+        Right (evalPrimVecMask p (bfActive bf) v)
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing           -> Left (MissingField colName)
+        Just (ColInt64 v) -> Right (evalPrimVecMask p (bfActive bf) v)
+        Just _            -> Left (TypeMismatch colName "Expected Int64 column")
+
+-- | Evaluate a @Double -> Bool@ predicate directly on raw CSV bytes across
+-- active bits (Eisel-Lemire directly on slice, zero intermediate array!).
+{-# INLINE evalDoubleMask #-}
+evalDoubleMask :: T.Text -> (Double -> Bool) -> BatchFrame -> Either QueryError Mask
+evalDoubleMask colName p bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColDouble v) -> Right (evalPrimVecMask p (bfActive bf) v)
+    Just (ColOptDouble v valid) -> Right (evalPrimVecMask p (maskAnd (bfActive bf) valid) v)
+    Just _ -> Left (TypeMismatch colName "Expected Double column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
+        I# colIdx# <- csvColIndexOf hm colName
+        let !hq# = if hasQ then 1# else 0#
+            !(Mask n activeWs) = bfActive bf
+            !nw = VP.length activeWs
+        Right $ Mask n $ VP.generate nw $ \wIdx ->
+          let !base = wIdx `shiftL` 6
+              !w0   = VP.unsafeIndex activeWs wIdx
+              go !w !acc
+                | w == 0    = acc
+                | otherwise =
+                    let !bit = countTrailingZeros w
+                        !(I# r#) = VP.unsafeIndex rowIdxs (base + bit)
+                        !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                        !hit =
+                          if isTrue# (colIdx# >=# nC#)
+                            then False
+                            else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                 in case prepareField# ba s# e# hq# opts of
+                                      (# _ | #) -> False
+                                      (# | (# inS, inE, _, hasEsc #) #) ->
+                                        if isTrue# (hasEsc /=# 0#)
+                                          then False
+                                          else case parseDoubleSlice# ba inS inE of
+                                            (# _ | #)  -> False
+                                            (# | d# #) -> p (D# d#)
+                        !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                    in go (w .&. (w - 1)) acc'
+          in go w0 0
+      NdjsonBatchSource pb idx docStarts -> do
+        v <- extractNdjsonDouble [colName] (bfActive bf) pb idx docStarts
+        Right (evalPrimVecMask p (bfActive bf) v)
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing            -> Left (MissingField colName)
+        Just (ColDouble v) -> Right (evalPrimVecMask p (bfActive bf) v)
+        Just _             -> Left (TypeMismatch colName "Expected Double column")
+
+-- | Evaluate a @Bool@ column as a 'Mask' across active bits.
+evalBoolMask :: T.Text -> BatchFrame -> Either QueryError Mask
+evalBoolMask colName bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColBool m) -> Right (maskAnd (bfActive bf) m)
+    Just _           -> Left (TypeMismatch colName "Expected Bool column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
+        I# colIdx# <- csvColIndexOf hm colName
+        let !hq# = if hasQ then 1# else 0#
+            !(Mask n activeWs) = bfActive bf
+            !nw = VP.length activeWs
+        Right $ Mask n $ VP.generate nw $ \wIdx ->
+          let !base = wIdx `shiftL` 6
+              !w0   = VP.unsafeIndex activeWs wIdx
+              go !w !acc
+                | w == 0    = acc
+                | otherwise =
+                    let !bit = countTrailingZeros w
+                        !(I# r#) = VP.unsafeIndex rowIdxs (base + bit)
+                        !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                        !hit =
+                          if isTrue# (colIdx# >=# nC#)
+                            then False
+                            else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                 in case prepareField# ba s# e# hq# opts of
+                                      (# _ | #) -> False
+                                      (# | (# inS, inE, _, hasEsc #) #) ->
+                                        if isTrue# (hasEsc /=# 0#)
+                                          then False
+                                          else case parseBoolSlice# ba inS inE of
+                                            (# _ | #) -> False
+                                            (# | b #) -> b
+                        !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                    in go (w .&. (w - 1)) acc'
+          in go w0 0
+      NdjsonBatchSource pb idx docStarts -> do
+        m <- extractNdjsonBool [colName] (bfActive bf) pb idx docStarts
+        Right (maskAnd (bfActive bf) m)
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing          -> Left (MissingField colName)
+        Just (ColBool m) -> Right (maskAnd (bfActive bf) m)
+        Just _           -> Left (TypeMismatch colName "Expected Bool column")
+
+evalTextVecMask :: (T.Text -> Bool) -> Mask -> V.Vector T.Text -> Mask
+evalTextVecMask p (Mask n activeWs) tv =
+  Mask n $ VP.generate (VP.length activeWs) $ \wIdx ->
+    let !base = wIdx `shiftL` 6
+        !w0   = VP.unsafeIndex activeWs wIdx
+        go !w !acc
+          | w == 0    = acc
+          | otherwise =
+              let !bit = countTrailingZeros w
+                  !acc' = if p (V.unsafeIndex tv (base + bit)) then acc .|. (1 `shiftL` bit) else acc
+              in go (w .&. (w - 1)) acc'
+    in go w0 0
+
+evalOptTextVecMask :: (T.Text -> Bool) -> Mask -> V.Vector (Maybe T.Text) -> Mask
+evalOptTextVecMask p (Mask n activeWs) tv =
+  Mask n $ VP.generate (VP.length activeWs) $ \wIdx ->
+    let !base = wIdx `shiftL` 6
+        !w0   = VP.unsafeIndex activeWs wIdx
+        go !w !acc
+          | w == 0    = acc
+          | otherwise =
+              let !bit = countTrailingZeros w
+                  !hit = case V.unsafeIndex tv (base + bit) of
+                           Just t  -> p t
+                           Nothing -> False
+                  !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+              in go (w .&. (w - 1)) acc'
+    in go w0 0
+
+evalMaybeVecMask :: Mask -> V.Vector (Maybe a) -> Mask
+evalMaybeVecMask (Mask n activeWs) tv =
+  Mask n $ VP.generate (VP.length activeWs) $ \wIdx ->
+    let !base = wIdx `shiftL` 6
+        !w0   = VP.unsafeIndex activeWs wIdx
+        go !w !acc
+          | w == 0    = acc
+          | otherwise =
+              let !bit = countTrailingZeros w
+                  !acc' = case V.unsafeIndex tv (base + bit) of
+                            Just _  -> acc .|. (1 `shiftL` bit)
+                            Nothing -> acc
+              in go (w .&. (w - 1)) acc'
+    in go w0 0
+
+{-# INLINE evalPrimVecMask #-}
+evalPrimVecMask :: VP.Prim a => (a -> Bool) -> Mask -> VP.Vector a -> Mask
+evalPrimVecMask p (Mask n activeWs) v =
+  Mask n $ VP.generate (VP.length activeWs) $ \wIdx ->
+    let !base = wIdx `shiftL` 6
+        !w0   = VP.unsafeIndex activeWs wIdx
+        go !w !acc
+          | w == 0    = acc
+          | otherwise =
+              let !bit = countTrailingZeros w
+                  !acc' = if p (VP.unsafeIndex v (base + bit)) then acc .|. (1 `shiftL` bit) else acc
+              in go (w .&. (w - 1)) acc'
+    in go w0 0
+
+--------------------------------------------------------------------------------
+-- Masked Column Materialization (only active rows are decoded!)
+--------------------------------------------------------------------------------
+
+readColDouble :: T.Text -> BatchFrame -> Either QueryError (VP.Vector Double)
+readColDouble colName bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColDouble v) -> Right v
+    Just _             -> Left (TypeMismatch colName "Expected Double column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
+        I# colIdx# <- csvColIndexOf hm colName
+        let !hq# = if hasQ then 1# else 0#
+            !(Mask n activeWs) = bfActive bf
+            !nw = VP.length activeWs
+        runST $ do
+          mv <- VPM.replicate n (0.0 :: Double)
+          let goW !wIdx
+                | wIdx >= nw = Right <$> VP.unsafeFreeze mv
+                | otherwise  =
+                    let !base = wIdx `shiftL` 6
+                        !w0   = VP.unsafeIndex activeWs wIdx
+                        goB !w
+                          | w == 0    = goW (wIdx + 1)
+                          | otherwise =
+                              let !bit = countTrailingZeros w
+                                  !idx = base + bit
+                                  !(I# r#) = VP.unsafeIndex rowIdxs idx
+                                  !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                              in if isTrue# (colIdx# >=# nC#)
+                                   then pure (Left (MissingField colName))
+                                   else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                        in case prepareField# ba s# e# hq# opts of
+                                             (# err | #) -> pure (Left (CsvSourceError err))
+                                             (# | (# inS, inE, _, hasEsc #) #) ->
+                                               if isTrue# (hasEsc /=# 0#)
+                                                 then pure (Left (TypeMismatch colName "Escaped quote inside Double"))
+                                                 else case parseDoubleSlice# ba inS inE of
+                                                   (# err | #) -> pure (Left (CsvSourceError err))
+                                                   (# | d# #)  -> do
+                                                     VPM.unsafeWrite mv idx (D# d#)
+                                                     goB (w .&. (w - 1))
+                    in goB w0
+          goW 0
+      NdjsonBatchSource pb idx docStarts ->
+        extractNdjsonDouble [colName] (bfActive bf) pb idx docStarts
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing            -> Left (MissingField colName)
+        Just (ColDouble v) -> Right v
+        Just _             -> Left (TypeMismatch colName "Expected Double column")
+
+readColInt64 :: T.Text -> BatchFrame -> Either QueryError (VP.Vector Int64)
+readColInt64 colName bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColInt64 v) -> Right v
+    Just _            -> Left (TypeMismatch colName "Expected Int64 column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
+        I# colIdx# <- csvColIndexOf hm colName
+        let !hq# = if hasQ then 1# else 0#
+            !(Mask n activeWs) = bfActive bf
+            !nw = VP.length activeWs
+        runST $ do
+          mv <- VPM.replicate n (0 :: Int64)
+          let goW !wIdx
+                | wIdx >= nw = Right <$> VP.unsafeFreeze mv
+                | otherwise  =
+                    let !base = wIdx `shiftL` 6
+                        !w0   = VP.unsafeIndex activeWs wIdx
+                        goB !w
+                          | w == 0    = goW (wIdx + 1)
+                          | otherwise =
+                              let !bit = countTrailingZeros w
+                                  !idx = base + bit
+                                  !(I# r#) = VP.unsafeIndex rowIdxs idx
+                                  !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                              in if isTrue# (colIdx# >=# nC#)
+                                   then pure (Left (MissingField colName))
+                                   else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                        in case prepareField# ba s# e# hq# opts of
+                                             (# err | #) -> pure (Left (CsvSourceError err))
+                                             (# | (# inS, inE, _, hasEsc #) #) ->
+                                               if isTrue# (hasEsc /=# 0#)
+                                                 then pure (Left (TypeMismatch colName "Escaped quote inside Int64"))
+                                                 else case parseInt64Slice# ba inS inE of
+                                                   (# err | #) -> pure (Left (CsvSourceError err))
+                                                   (# | i# #)  -> do
+                                                     VPM.unsafeWrite mv idx (I64# i#)
+                                                     goB (w .&. (w - 1))
+                    in goB w0
+          goW 0
+      NdjsonBatchSource pb idx docStarts ->
+        extractNdjsonInt64 [colName] (bfActive bf) pb idx docStarts
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing           -> Left (MissingField colName)
+        Just (ColInt64 v) -> Right v
+        Just _            -> Left (TypeMismatch colName "Expected Int64 column")
+
+readColText :: T.Text -> BatchFrame -> Either QueryError (V.Vector T.Text)
+readColText colName bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColText v) -> Right v
+    Just _           -> Left (TypeMismatch colName "Expected Text column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
+        I# colIdx# <- csvColIndexOf hm colName
+        let !hq# = if hasQ then 1# else 0#
+            !(Mask n activeWs) = bfActive bf
+            !nw = VP.length activeWs
+        runST $ do
+          mv <- VM.replicate n T.empty
+          let goW !wIdx
+                | wIdx >= nw = Right <$> V.unsafeFreeze mv
+                | otherwise  =
+                    let !base = wIdx `shiftL` 6
+                        !w0   = VP.unsafeIndex activeWs wIdx
+                        goB !w
+                          | w == 0    = goW (wIdx + 1)
+                          | otherwise =
+                              let !bit = countTrailingZeros w
+                                  !idx = base + bit
+                                  !(I# r#) = VP.unsafeIndex rowIdxs idx
+                                  !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                              in if isTrue# (colIdx# >=# nC#)
+                                   then pure (Left (MissingField colName))
+                                   else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                        in case decodeFieldText# ba s# e# hq# opts of
+                                             (# err | #) -> pure (Left (CsvSourceError err))
+                                             (# | t #)   -> do
+                                               VM.unsafeWrite mv idx t
+                                               goB (w .&. (w - 1))
+                    in goB w0
+          goW 0
+      NdjsonBatchSource pb idx docStarts ->
+        extractNdjsonText [colName] (bfActive bf) pb idx docStarts
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing          -> Left (MissingField colName)
+        Just (ColText v) -> Right v
+        Just _           -> Left (TypeMismatch colName "Expected Text column")
+
+readColBool :: T.Text -> BatchFrame -> Either QueryError Mask
+readColBool = evalBoolMask
+
+readColOptDouble :: T.Text -> BatchFrame -> Either QueryError (VP.Vector Double, Mask)
+readColOptDouble colName bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColOptDouble v m) -> Right (v, m)
+    Just (ColDouble v)      -> Right (v, bfActive bf)
+    Just _                  -> Left (TypeMismatch colName "Expected Maybe Double column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs ->
+        case COD.lookupHeader hm colName of
+          Nothing -> Right (VP.replicate (bfLen bf) 0.0, maskFalse (bfLen bf))
+          Just (I# colIdx#) ->
+            let !hq# = if hasQ then 1# else 0#
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in runST $ do
+                 mv <- VPM.replicate n (0.0 :: Double)
+                 mw <- VPM.replicate nw (0 :: Word64)
+                 let goW !wIdx
+                       | wIdx >= nw = do
+                           v <- VP.unsafeFreeze mv
+                           ws <- VP.unsafeFreeze mw
+                           pure (Right (v, Mask n ws))
+                       | otherwise =
+                           let !base = wIdx `shiftL` 6
+                               !w0   = VP.unsafeIndex activeWs wIdx
+                               goB !w !validAcc
+                                 | w == 0 = do
+                                     VPM.unsafeWrite mw wIdx validAcc
+                                     goW (wIdx + 1)
+                                 | otherwise =
+                                     let !bit = countTrailingZeros w
+                                         !idx = base + bit
+                                         !(I# r#) = VP.unsafeIndex rowIdxs idx
+                                         !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                                     in if isTrue# (colIdx# >=# nC#)
+                                          then goB (w .&. (w - 1)) validAcc
+                                          else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                               in if isNullSlice# ba s# e# hq# opts
+                                                    then goB (w .&. (w - 1)) validAcc
+                                                    else case prepareField# ba s# e# hq# opts of
+                                                      (# err | #) -> pure (Left (CsvSourceError err))
+                                                      (# | (# inS, inE, _, _ #) #) ->
+                                                        case parseDoubleSlice# ba inS inE of
+                                                          (# err | #) -> pure (Left (CsvSourceError err))
+                                                          (# | d# #)  -> do
+                                                            VPM.unsafeWrite mv idx (D# d#)
+                                                            goB (w .&. (w - 1)) (validAcc .|. (1 `shiftL` bit))
+                           in goB w0 0
+                 goW 0
+      NdjsonBatchSource pb idx docStarts -> do
+        (v, m) <- extractNdjsonOptDouble [colName] (bfActive bf) pb idx docStarts
+        Right (v, m)
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing                 -> Right (VP.replicate (bfLen bf) 0.0, maskFalse (bfLen bf))
+        Just (ColOptDouble v m) -> Right (v, m)
+        Just (ColDouble v)      -> Right (v, bfActive bf)
+        Just _                  -> Left (TypeMismatch colName "Expected Maybe Double column")
+
+readColOptInt64 :: T.Text -> BatchFrame -> Either QueryError (VP.Vector Int64, Mask)
+readColOptInt64 colName bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColOptInt64 v m) -> Right (v, m)
+    Just (ColInt64 v)      -> Right (v, bfActive bf)
+    Just _                 -> Left (TypeMismatch colName "Expected Maybe Int64 column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs ->
+        case COD.lookupHeader hm colName of
+          Nothing -> Right (VP.replicate (bfLen bf) 0, maskFalse (bfLen bf))
+          Just (I# colIdx#) ->
+            let !hq# = if hasQ then 1# else 0#
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in runST $ do
+                 mv <- VPM.replicate n (0 :: Int64)
+                 mw <- VPM.replicate nw (0 :: Word64)
+                 let goW !wIdx
+                       | wIdx >= nw = do
+                           v <- VP.unsafeFreeze mv
+                           ws <- VP.unsafeFreeze mw
+                           pure (Right (v, Mask n ws))
+                       | otherwise =
+                           let !base = wIdx `shiftL` 6
+                               !w0   = VP.unsafeIndex activeWs wIdx
+                               goB !w !validAcc
+                                 | w == 0 = do
+                                     VPM.unsafeWrite mw wIdx validAcc
+                                     goW (wIdx + 1)
+                                 | otherwise =
+                                     let !bit = countTrailingZeros w
+                                         !idx = base + bit
+                                         !(I# r#) = VP.unsafeIndex rowIdxs idx
+                                         !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                                     in if isTrue# (colIdx# >=# nC#)
+                                          then goB (w .&. (w - 1)) validAcc
+                                          else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                               in if isNullSlice# ba s# e# hq# opts
+                                                    then goB (w .&. (w - 1)) validAcc
+                                                    else case prepareField# ba s# e# hq# opts of
+                                                      (# err | #) -> pure (Left (CsvSourceError err))
+                                                      (# | (# inS, inE, _, _ #) #) ->
+                                                        case parseInt64Slice# ba inS inE of
+                                                          (# err | #) -> pure (Left (CsvSourceError err))
+                                                          (# | i# #)  -> do
+                                                            VPM.unsafeWrite mv idx (I64# i#)
+                                                            goB (w .&. (w - 1)) (validAcc .|. (1 `shiftL` bit))
+                           in goB w0 0
+                 goW 0
+      NdjsonBatchSource pb idx docStarts -> do
+        (v, m) <- extractNdjsonOptInt64 [colName] (bfActive bf) pb idx docStarts
+        Right (v, m)
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing                -> Right (VP.replicate (bfLen bf) 0, maskFalse (bfLen bf))
+        Just (ColOptInt64 v m) -> Right (v, m)
+        Just (ColInt64 v)      -> Right (v, bfActive bf)
+        Just _                 -> Left (TypeMismatch colName "Expected Maybe Int64 column")
+
+readColOptText :: T.Text -> BatchFrame -> Either QueryError (V.Vector (Maybe T.Text))
+readColOptText colName bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColOptText v) -> Right v
+    Just (ColText v)    -> Right (V.map Just v)
+    Just _              -> Left (TypeMismatch colName "Expected Maybe Text column")
+    Nothing -> case bfSource bf of
+      CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs ->
+        case COD.lookupHeader hm colName of
+          Nothing -> Right (V.replicate (bfLen bf) Nothing)
+          Just (I# colIdx#) ->
+            let !hq# = if hasQ then 1# else 0#
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in runST $ do
+                 mv <- VM.replicate n Nothing
+                 let goW !wIdx
+                       | wIdx >= nw = Right <$> V.unsafeFreeze mv
+                       | otherwise  =
+                           let !base = wIdx `shiftL` 6
+                               !w0   = VP.unsafeIndex activeWs wIdx
+                               goB !w
+                                 | w == 0    = goW (wIdx + 1)
+                                 | otherwise =
+                                     let !bit = countTrailingZeros w
+                                         !idx = base + bit
+                                         !(I# r#) = VP.unsafeIndex rowIdxs idx
+                                         !(# dS#, nC# #) = COD.rowBounds# rowEnds r#
+                                     in if isTrue# (colIdx# >=# nC#)
+                                          then goB (w .&. (w - 1))
+                                          else let !(# s#, e# #) = COD.colSlice# ba dOffs dS# nC# rawLen# colIdx#
+                                               in if isNullSlice# ba s# e# hq# opts
+                                                    then goB (w .&. (w - 1))
+                                                    else case decodeFieldText# ba s# e# hq# opts of
+                                                      (# err | #) -> pure (Left (CsvSourceError err))
+                                                      (# | t #)   -> do
+                                                        VM.unsafeWrite mv idx (Just t)
+                                                        goB (w .&. (w - 1))
+                           in goB w0
+                 goW 0
+      NdjsonBatchSource pb idx docStarts ->
+        extractNdjsonOptText [colName] (bfActive bf) pb idx docStarts
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing             -> Right (V.replicate (bfLen bf) Nothing)
+        Just (ColOptText v) -> Right v
+        Just (ColText v)    -> Right (V.map Just v)
+        Just _              -> Left (TypeMismatch colName "Expected Maybe Text column")
+
+--------------------------------------------------------------------------------
+-- Nested JSON Paths (NDJSON documents AND JSON-embedded-inside-CSV cells!)
+--------------------------------------------------------------------------------
+
+readJsonPathDouble :: [T.Text] -> BatchFrame -> Either QueryError (VP.Vector Double)
+readJsonPathDouble path bf = case bfSource bf of
+  NdjsonBatchSource pb idx docStarts ->
+    extractNdjsonDouble path (bfActive bf) pb idx docStarts
+  CsvBatchSource{} -> case path of
+    [colName] -> readColDouble colName bf
+    (colName : subPath) -> do
+      rawJsonTexts <- readColText colName bf
+      let !(Mask n activeWs) = bfActive bf
+          !dec = JQ.runObjectQuery (JQ.fieldPath @Double subPath)
+      runST $ do
+        mv <- VPM.replicate n (0.0 :: Double)
+        let !nw = VP.length activeWs
+            goW !wIdx
+              | wIdx >= nw = Right <$> VP.unsafeFreeze mv
+              | otherwise  =
+                  let !base = wIdx `shiftL` 6
+                      !w0   = VP.unsafeIndex activeWs wIdx
+                      goB !w
+                        | w == 0    = goW (wIdx + 1)
+                        | otherwise =
+                            let !bit = countTrailingZeros w
+                                !idx = base + bit
+                                !jbs = TE.encodeUtf8 (V.unsafeIndex rawJsonTexts idx)
+                            in case decodeJsonCell dec jbs of
+                                 Left err -> pure (Left (JsonSourceError err))
+                                 Right v  -> do
+                                   VPM.unsafeWrite mv idx v
+                                   goB (w .&. (w - 1))
+                  in goB w0
+        goW 0
+    []        -> Left (CustomQueryError "Empty JSON path")
+  MemBatchSource{} -> case path of
+    [colName] -> readColDouble colName bf
+    _         -> Left (CustomQueryError "Nested JSON paths not supported on MemBatchSource")
+
+readJsonPathInt64 :: [T.Text] -> BatchFrame -> Either QueryError (VP.Vector Int64)
+readJsonPathInt64 path bf = case bfSource bf of
+  NdjsonBatchSource pb idx docStarts ->
+    extractNdjsonInt64 path (bfActive bf) pb idx docStarts
+  CsvBatchSource{} -> case path of
+    [colName] -> readColInt64 colName bf
+    (colName : subPath) -> do
+      rawJsonTexts <- readColText colName bf
+      let !(Mask n activeWs) = bfActive bf
+          !dec = JQ.runObjectQuery (JQ.fieldPath @Int64 subPath)
+      runST $ do
+        mv <- VPM.replicate n (0 :: Int64)
+        let !nw = VP.length activeWs
+            goW !wIdx
+              | wIdx >= nw = Right <$> VP.unsafeFreeze mv
+              | otherwise  =
+                  let !base = wIdx `shiftL` 6
+                      !w0   = VP.unsafeIndex activeWs wIdx
+                      goB !w
+                        | w == 0    = goW (wIdx + 1)
+                        | otherwise =
+                            let !bit = countTrailingZeros w
+                                !idx = base + bit
+                                !jbs = TE.encodeUtf8 (V.unsafeIndex rawJsonTexts idx)
+                            in case decodeJsonCell dec jbs of
+                                 Left err -> pure (Left (JsonSourceError err))
+                                 Right v  -> do
+                                   VPM.unsafeWrite mv idx v
+                                   goB (w .&. (w - 1))
+                  in goB w0
+        goW 0
+    []        -> Left (CustomQueryError "Empty JSON path")
+  MemBatchSource{} -> case path of
+    [colName] -> readColInt64 colName bf
+    _         -> Left (CustomQueryError "Nested JSON paths not supported on MemBatchSource")
+
+readJsonPathText :: [T.Text] -> BatchFrame -> Either QueryError (V.Vector T.Text)
+readJsonPathText path bf = case bfSource bf of
+  NdjsonBatchSource pb idx docStarts ->
+    extractNdjsonText path (bfActive bf) pb idx docStarts
+  CsvBatchSource{} -> case path of
+    [colName] -> readColText colName bf
+    (colName : subPath) -> do
+      rawJsonTexts <- readColText colName bf
+      let !(Mask n activeWs) = bfActive bf
+          !dec = JQ.runObjectQuery (JQ.fieldPath @T.Text subPath)
+      runST $ do
+        mv <- VM.replicate n T.empty
+        let !nw = VP.length activeWs
+            goW !wIdx
+              | wIdx >= nw = Right <$> V.unsafeFreeze mv
+              | otherwise  =
+                  let !base = wIdx `shiftL` 6
+                      !w0   = VP.unsafeIndex activeWs wIdx
+                      goB !w
+                        | w == 0    = goW (wIdx + 1)
+                        | otherwise =
+                            let !bit = countTrailingZeros w
+                                !idx = base + bit
+                                !jbs = TE.encodeUtf8 (V.unsafeIndex rawJsonTexts idx)
+                            in case decodeJsonCell dec jbs of
+                                 Left err -> pure (Left (JsonSourceError err))
+                                 Right v  -> do
+                                   VM.unsafeWrite mv idx v
+                                   goB (w .&. (w - 1))
+                  in goB w0
+        goW 0
+    []        -> Left (CustomQueryError "Empty JSON path")
+  MemBatchSource{} -> case path of
+    [colName] -> readColText colName bf
+    _         -> Left (CustomQueryError "Nested JSON paths not supported on MemBatchSource")
+
+--------------------------------------------------------------------------------
+-- NDJSON column extractors via talos ObjectQuery (masked — only active rows!)
+--------------------------------------------------------------------------------
+
+extractNdjsonDouble
+  :: [T.Text] -> Mask -> JBuf.PaddedBuffer -> JScan.StructuralIndex -> VP.Vector Int
+  -> Either QueryError (VP.Vector Double)
+extractNdjsonDouble path (Mask n activeWs) pb idx docStarts =
+  let !dec = JQ.runObjectQuery (JQ.fieldPath @Double path)
+      !nw  = VP.length activeWs
+  in runST $ do
+       mv <- VPM.replicate n (0.0 :: Double)
+       let goW !wIdx
+             | wIdx >= nw = Right <$> VP.unsafeFreeze mv
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     goB !w
+                       | w == 0    = goW (wIdx + 1)
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !i   = base + bit
+                               !tok = VP.unsafeIndex docStarts i
+                           in case JOD.runDecoderAt JOD.defaultMaxDepth pb idx tok dec of
+                                Left err     -> pure (Left (JsonSourceError err))
+                                Right (_, v) -> do
+                                  VPM.unsafeWrite mv i v
+                                  goB (w .&. (w - 1))
+                 in goB w0
+       goW 0
+
+extractNdjsonInt64
+  :: [T.Text] -> Mask -> JBuf.PaddedBuffer -> JScan.StructuralIndex -> VP.Vector Int
+  -> Either QueryError (VP.Vector Int64)
+extractNdjsonInt64 path (Mask n activeWs) pb idx docStarts =
+  let !dec = JQ.runObjectQuery (JQ.fieldPath @Int64 path)
+      !nw  = VP.length activeWs
+  in runST $ do
+       mv <- VPM.replicate n (0 :: Int64)
+       let goW !wIdx
+             | wIdx >= nw = Right <$> VP.unsafeFreeze mv
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     goB !w
+                       | w == 0    = goW (wIdx + 1)
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !i   = base + bit
+                               !tok = VP.unsafeIndex docStarts i
+                           in case JOD.runDecoderAt JOD.defaultMaxDepth pb idx tok dec of
+                                Left err     -> pure (Left (JsonSourceError err))
+                                Right (_, v) -> do
+                                  VPM.unsafeWrite mv i v
+                                  goB (w .&. (w - 1))
+                 in goB w0
+       goW 0
+
+extractNdjsonText
+  :: [T.Text] -> Mask -> JBuf.PaddedBuffer -> JScan.StructuralIndex -> VP.Vector Int
+  -> Either QueryError (V.Vector T.Text)
+extractNdjsonText path (Mask n activeWs) pb idx docStarts =
+  let !dec = JQ.runObjectQuery (JQ.fieldPath @T.Text path)
+      !nw  = VP.length activeWs
+  in runST $ do
+       mv <- VM.replicate n T.empty
+       let goW !wIdx
+             | wIdx >= nw = Right <$> V.unsafeFreeze mv
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     goB !w
+                       | w == 0    = goW (wIdx + 1)
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !i   = base + bit
+                               !tok = VP.unsafeIndex docStarts i
+                           in case JOD.runDecoderAt JOD.defaultMaxDepth pb idx tok dec of
+                                Left err     -> pure (Left (JsonSourceError err))
+                                Right (_, v) -> do
+                                  VM.unsafeWrite mv i v
+                                  goB (w .&. (w - 1))
+                 in goB w0
+       goW 0
+
+extractNdjsonBool
+  :: [T.Text] -> Mask -> JBuf.PaddedBuffer -> JScan.StructuralIndex -> VP.Vector Int
+  -> Either QueryError Mask
+extractNdjsonBool path (Mask n activeWs) pb idx docStarts =
+  let !dec = JQ.runObjectQuery (JQ.fieldPath @Bool path)
+      !nw  = VP.length activeWs
+  in runST $ do
+       mw <- VPM.replicate nw (0 :: Word64)
+       let goW !wIdx
+             | wIdx >= nw = Right . Mask n <$> VP.unsafeFreeze mw
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     goB !w !acc
+                       | w == 0 = do
+                           VPM.unsafeWrite mw wIdx acc
+                           goW (wIdx + 1)
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !i   = base + bit
+                               !tok = VP.unsafeIndex docStarts i
+                           in case JOD.runDecoderAt JOD.defaultMaxDepth pb idx tok dec of
+                                Left err     -> pure (Left (JsonSourceError err))
+                                Right (_, b) ->
+                                  let !acc' = if b then acc .|. (1 `shiftL` bit) else acc
+                                  in goB (w .&. (w - 1)) acc'
+                 in goB w0 0
+       goW 0
+
+extractNdjsonOptDouble
+  :: [T.Text] -> Mask -> JBuf.PaddedBuffer -> JScan.StructuralIndex -> VP.Vector Int
+  -> Either QueryError (VP.Vector Double, Mask)
+extractNdjsonOptDouble path (Mask n activeWs) pb idx docStarts =
+  let !dec = JQ.runObjectQuery (JQ.fieldOptPath @Double path)
+      !nw  = VP.length activeWs
+  in runST $ do
+       mv <- VPM.replicate n (0.0 :: Double)
+       mw <- VPM.replicate nw (0 :: Word64)
+       let goW !wIdx
+             | wIdx >= nw = do
+                 v <- VP.unsafeFreeze mv
+                 ws <- VP.unsafeFreeze mw
+                 pure (Right (v, Mask n ws))
+             | otherwise =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     goB !w !acc
+                       | w == 0 = do
+                           VPM.unsafeWrite mw wIdx acc
+                           goW (wIdx + 1)
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !i   = base + bit
+                               !tok = VP.unsafeIndex docStarts i
+                           in case JOD.runDecoderAt JOD.defaultMaxDepth pb idx tok dec of
+                                Left err          -> pure (Left (JsonSourceError err))
+                                Right (_, Nothing) -> goB (w .&. (w - 1)) acc
+                                Right (_, Just v)  -> do
+                                  VPM.unsafeWrite mv i v
+                                  goB (w .&. (w - 1)) (acc .|. (1 `shiftL` bit))
+                 in goB w0 0
+       goW 0
+
+extractNdjsonOptInt64
+  :: [T.Text] -> Mask -> JBuf.PaddedBuffer -> JScan.StructuralIndex -> VP.Vector Int
+  -> Either QueryError (VP.Vector Int64, Mask)
+extractNdjsonOptInt64 path (Mask n activeWs) pb idx docStarts =
+  let !dec = JQ.runObjectQuery (JQ.fieldOptPath @Int64 path)
+      !nw  = VP.length activeWs
+  in runST $ do
+       mv <- VPM.replicate n (0 :: Int64)
+       mw <- VPM.replicate nw (0 :: Word64)
+       let goW !wIdx
+             | wIdx >= nw = do
+                 v <- VP.unsafeFreeze mv
+                 ws <- VP.unsafeFreeze mw
+                 pure (Right (v, Mask n ws))
+             | otherwise =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     goB !w !acc
+                       | w == 0 = do
+                           VPM.unsafeWrite mw wIdx acc
+                           goW (wIdx + 1)
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !i   = base + bit
+                               !tok = VP.unsafeIndex docStarts i
+                           in case JOD.runDecoderAt JOD.defaultMaxDepth pb idx tok dec of
+                                Left err          -> pure (Left (JsonSourceError err))
+                                Right (_, Nothing) -> goB (w .&. (w - 1)) acc
+                                Right (_, Just v)  -> do
+                                  VPM.unsafeWrite mv i v
+                                  goB (w .&. (w - 1)) (acc .|. (1 `shiftL` bit))
+                 in goB w0 0
+       goW 0
+
+extractNdjsonOptText
+  :: [T.Text] -> Mask -> JBuf.PaddedBuffer -> JScan.StructuralIndex -> VP.Vector Int
+  -> Either QueryError (V.Vector (Maybe T.Text))
+extractNdjsonOptText path (Mask n activeWs) pb idx docStarts =
+  let !dec = JQ.runObjectQuery (JQ.fieldOptPath @T.Text path)
+      !nw  = VP.length activeWs
+  in runST $ do
+       mv <- VM.replicate n Nothing
+       let goW !wIdx
+             | wIdx >= nw = Right <$> V.unsafeFreeze mv
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     goB !w
+                       | w == 0    = goW (wIdx + 1)
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !i   = base + bit
+                               !tok = VP.unsafeIndex docStarts i
+                           in case JOD.runDecoderAt JOD.defaultMaxDepth pb idx tok dec of
+                                Left err      -> pure (Left (JsonSourceError err))
+                                Right (_, mv') -> do
+                                  VM.unsafeWrite mv i mv'
+                                  goB (w .&. (w - 1))
+                 in goB w0
+       goW 0

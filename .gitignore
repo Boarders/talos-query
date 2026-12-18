@@ -1,0 +1,11 @@
+dist-newstyle/
+dist-*/
+.ghc.environment.*
+*.o
+*.hi
+*.dyn_o
+*.dyn_hi
+*.prof
+*.hp
+*.eventlog
+.DS_Store

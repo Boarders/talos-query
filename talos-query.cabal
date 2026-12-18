@@ -1,0 +1,107 @@
+cabal-version: 3.4
+name:          talos-query
+version:       0.1.0.0
+synopsis:      Vectorized bitmask, Lawvere-categorical, APL-flavored streaming query engine for CSV & NDJSON
+description:
+  A pure-Haskell, vectorized (4,096-row columnar batch) bitmask streaming query
+  engine unifying @talos-csv@ (CSV/DSV) and @talos@ (NDJSON/JSON).
+
+  Combines Lawvere-style left-to-right diagrammatic pipelines (@>>>@ / @≫@),
+  product fan-out (@&&&@), optic setters (@overCol@, @setCol@, @dropCol@),
+  gradually typed schemas (@OverloadedRecordDot@ + dynamic @OverloadedLabels@),
+  APL/BQN-inspired first-class bitmask algebra (@Mask@, compress, indicator
+  math, segmented scans), streaming Mealy-machine stateful scans, O(1)
+  hash-lookup joins, and raw-byte zero-allocation @GROUP BY@ aggregation.
+category:      Data, Streaming, Query
+license:       0BSD
+license-file:  LICENSE
+author:        Callan McGill
+maintainer:    Callan McGill
+tested-with:   GHC == 10.0.1
+build-type:    Simple
+
+common shared-options
+  default-language: GHC2021
+  ghc-options:
+    -Wall
+    -Wno-unused-imports
+
+library
+  import:          shared-options
+  hs-source-dirs:  src
+  exposed-modules:
+    Talos.Query
+    Talos.Query.Prelude
+    Talos.Query.Error
+    Talos.Query.Mask
+    Talos.Query.Schema
+    Talos.Query.Scan
+    Talos.Query.Batch
+    Talos.Query.Expr
+    Talos.Query.HashAgg
+    Talos.Query.Join
+    Talos.Query.Pipeline
+    Talos.Query.Exec.Csv
+    Talos.Query.Exec.Ndjson
+  build-depends:
+    , base                 >= 4.23 && < 5
+    , bytestring           >= 0.12 && < 0.13
+    , containers           >= 0.7  && < 0.9
+    , deepseq              >= 1.4  && < 1.6
+    , ghc-prim             >= 0.14 && < 0.15
+    , hashable             >= 1.4  && < 1.6
+    , primitive            >= 0.8  && < 0.10
+    , talos                >= 0.1
+    , talos-csv            >= 0.1
+    , text                 >= 2.1  && < 2.2
+    , unordered-containers >= 0.2  && < 0.3
+    , vector               >= 0.13 && < 0.14
+
+executable talos-query-examples
+  import:          shared-options
+  hs-source-dirs:  examples
+  main-is:         Main.hs
+  build-depends:
+    , base
+    , bytestring
+    , containers
+    , talos-query
+    , text
+    , vector
+
+test-suite talos-query-test
+  import:          shared-options
+  type:            exitcode-stdio-1.0
+  hs-source-dirs:  test
+  main-is:         Main.hs
+  build-depends:
+    , base
+    , bytestring
+    , containers
+    , hedgehog             >= 1.4
+    , talos
+    , talos-csv
+    , talos-query
+    , tasty                >= 1.4
+    , tasty-hedgehog       >= 1.4
+    , tasty-hunit          >= 0.10
+    , text
+    , unordered-containers
+    , vector
+
+benchmark talos-query-bench
+  import:          shared-options
+  type:            exitcode-stdio-1.0
+  hs-source-dirs:  bench
+  main-is:         Main.hs
+  ghc-options:     -threaded -rtsopts "-with-rtsopts=-N -A32m"
+  build-depends:
+    , base
+    , bytestring
+    , containers
+    , deepseq
+    , talos
+    , talos-csv
+    , talos-query
+    , text
+    , vector
