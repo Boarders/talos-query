@@ -98,6 +98,7 @@ benchmark talos-query-bench
   build-depends:
     , base
     , bytestring
+    , cassava              >= 0.5
     , containers
     , deepseq
     , talos
