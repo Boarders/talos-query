@@ -26,6 +26,8 @@ module Talos.Query.Batch
   , ColData(..)
   , BatchSource(..)
   , BatchFrame(..)
+  , mkBatchFrame
+  , zoomBatchFrame
   , batchHeaders
     -- * Constructing batches from CSV, NDJSON, and memory
   , csvToBatches
@@ -42,6 +44,7 @@ module Talos.Query.Batch
   , readJsonPathDouble
   , readJsonPathInt64
   , readJsonPathText
+  , readJsonPathBool
     -- * Fast raw-byte predicate -> Mask evaluation (zero Text allocation!)
   , evalEqTextMask
   , evalInTextMask
@@ -131,12 +134,23 @@ data BatchSource
 
 -- | One 4,096-row vectorized batch flowing through the query pipeline.
 data BatchFrame = BatchFrame
-  { bfLen     :: !Int
-  , bfActive  :: !Mask
-  , bfSource  :: !BatchSource
-  , bfDerived :: !(HM.HashMap T.Text ColData)
-  , bfDropped :: !(HM.HashMap T.Text ())
+  { bfLen        :: !Int
+  , bfActive     :: !Mask
+  , bfSource     :: !BatchSource
+  , bfDerived    :: !(HM.HashMap T.Text ColData)
+  , bfDropped    :: !(HM.HashMap T.Text ())
+  , bfJsonPrefix :: ![T.Text] -- ^ Active JSON object focus prefix (empty outside 'zoom')
   }
+
+-- | Construct a fresh 'BatchFrame' with all rows active and empty overlays.
+{-# INLINE mkBatchFrame #-}
+mkBatchFrame :: Int -> BatchSource -> BatchFrame
+mkBatchFrame n src = BatchFrame n (maskTrue n) src HM.empty HM.empty []
+
+-- | Focus a 'BatchFrame' into a nested JSON object field (used by @zoom #col@).
+{-# INLINE zoomBatchFrame #-}
+zoomBatchFrame :: T.Text -> BatchFrame -> BatchFrame
+zoomBatchFrame seg bf = bf { bfJsonPrefix = bfJsonPrefix bf ++ [seg], bfDerived = HM.empty }
 
 -- | Return the ordered column names of a 'BatchFrame' (excluding dropped columns,
 -- appending newly added derived columns).
@@ -154,11 +168,12 @@ batchHeaders bf =
 -- | Build an in-memory 'BatchFrame' from a list of named columns (for tests / REPL).
 memBatch :: Int -> [(T.Text, ColData)] -> BatchFrame
 memBatch n cols = BatchFrame
-  { bfLen     = n
-  , bfActive  = maskTrue n
-  , bfSource  = MemBatchSource (map fst cols) (HM.fromList cols)
-  , bfDerived = HM.empty
-  , bfDropped = HM.empty
+  { bfLen        = n
+  , bfActive     = maskTrue n
+  , bfSource     = MemBatchSource (map fst cols) (HM.fromList cols)
+  , bfDerived    = HM.empty
+  , bfDropped    = HM.empty
+  , bfJsonPrefix = []
   }
 
 --------------------------------------------------------------------------------
@@ -190,7 +205,7 @@ csvToBatches opts bSize bs =
                            let !len  = min step (total - off)
                                !slice = VP.slice off len allRows
                                !src   = CsvBatchSource opts pb idx hm slice
-                               !bf    = BatchFrame len (maskTrue len) src HM.empty HM.empty
+                               !bf    = mkBatchFrame len src
                            in bf : mkBatches (off + len)
                  in Right (mkBatches 0)
 
@@ -246,7 +261,7 @@ ndjsonToBatches bSize bs
                            let !len   = min step (nDocs - off)
                                !slice = VP.slice off len docStarts
                                !src   = NdjsonBatchSource pb idx slice
-                               !bf    = BatchFrame len (maskTrue len) src HM.empty HM.empty
+                               !bf    = mkBatchFrame len src
                            in bf : mkBatches (off + len)
                  in Right (mkBatches 0)
 
@@ -323,6 +338,9 @@ evalEqTextMask colName target bf =
     Just (ColText tv) -> Right (evalTextVecMask (== target) (bfActive bf) tv)
     Just (ColOptText tv) -> Right (evalOptTextVecMask (== target) (bfActive bf) tv)
     Just _ -> Left (TypeMismatch colName "Expected Text column")
+    Nothing | not (null (bfJsonPrefix bf)) -> do
+      tv <- readJsonPathText (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
+      Right (evalTextVecMask (== target) (bfActive bf) tv)
     Nothing -> case bfSource bf of
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
@@ -362,6 +380,9 @@ evalInTextMask colName targets bf =
     Just (ColText tv)    -> Right (evalTextVecMask (`elem` targets) (bfActive bf) tv)
     Just (ColOptText tv) -> Right (evalOptTextVecMask (`elem` targets) (bfActive bf) tv)
     Just _               -> Left (TypeMismatch colName "Expected Text column")
+    Nothing | not (null (bfJsonPrefix bf)) -> do
+      tv <- readJsonPathText (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
+      Right (evalTextVecMask (`elem` targets) (bfActive bf) tv)
     Nothing -> case bfSource bf of
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
@@ -403,6 +424,9 @@ evalPrefixTextMask colName pfx bf =
     Just (ColText tv)    -> Right (evalTextVecMask (pfx `T.isPrefixOf`) (bfActive bf) tv)
     Just (ColOptText tv) -> Right (evalOptTextVecMask (pfx `T.isPrefixOf`) (bfActive bf) tv)
     Just _               -> Left (TypeMismatch colName "Expected Text column")
+    Nothing | not (null (bfJsonPrefix bf)) -> do
+      tv <- readJsonPathText (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
+      Right (evalTextVecMask (pfx `T.isPrefixOf`) (bfActive bf) tv)
     Nothing -> case bfSource bf of
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
@@ -489,6 +513,9 @@ evalInt64Mask colName p bf =
     Just (ColInt64 v) -> Right (evalPrimVecMask p (bfActive bf) v)
     Just (ColOptInt64 v valid) -> Right (evalPrimVecMask p (maskAnd (bfActive bf) valid) v)
     Just _ -> Left (TypeMismatch colName "Expected Int64 column")
+    Nothing | not (null (bfJsonPrefix bf)) -> do
+      v <- readJsonPathInt64 (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
+      Right (evalPrimVecMask p (bfActive bf) v)
     Nothing -> case bfSource bf of
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
@@ -536,6 +563,9 @@ evalDoubleMask colName p bf =
     Just (ColDouble v) -> Right (evalPrimVecMask p (bfActive bf) v)
     Just (ColOptDouble v valid) -> Right (evalPrimVecMask p (maskAnd (bfActive bf) valid) v)
     Just _ -> Left (TypeMismatch colName "Expected Double column")
+    Nothing | not (null (bfJsonPrefix bf)) -> do
+      v <- readJsonPathDouble (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
+      Right (evalPrimVecMask p (bfActive bf) v)
     Nothing -> case bfSource bf of
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
@@ -580,6 +610,8 @@ evalBoolMask colName bf =
   case HM.lookup colName (bfDerived bf) of
     Just (ColBool m) -> Right (maskAnd (bfActive bf) m)
     Just _           -> Left (TypeMismatch colName "Expected Bool column")
+    Nothing | not (null (bfJsonPrefix bf)) ->
+      readJsonPathBool (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
     Nothing -> case bfSource bf of
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
@@ -685,6 +717,8 @@ readColDouble colName bf =
   case HM.lookup colName (bfDerived bf) of
     Just (ColDouble v) -> Right v
     Just _             -> Left (TypeMismatch colName "Expected Double column")
+    Nothing | not (null (bfJsonPrefix bf)) ->
+      readJsonPathDouble (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
     Nothing -> case bfSource bf of
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
@@ -732,6 +766,8 @@ readColInt64 colName bf =
   case HM.lookup colName (bfDerived bf) of
     Just (ColInt64 v) -> Right v
     Just _            -> Left (TypeMismatch colName "Expected Int64 column")
+    Nothing | not (null (bfJsonPrefix bf)) ->
+      readJsonPathInt64 (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
     Nothing -> case bfSource bf of
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
@@ -779,6 +815,8 @@ readColText colName bf =
   case HM.lookup colName (bfDerived bf) of
     Just (ColText v) -> Right v
     Just _           -> Left (TypeMismatch colName "Expected Text column")
+    Nothing | not (null (bfJsonPrefix bf)) ->
+      readJsonPathText (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
     Nothing -> case bfSource bf of
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
@@ -988,7 +1026,9 @@ readColOptText colName bf =
 --------------------------------------------------------------------------------
 
 readJsonPathDouble :: [T.Text] -> BatchFrame -> Either QueryError (VP.Vector Double)
-readJsonPathDouble path bf = case bfSource bf of
+readJsonPathDouble path0 bf =
+  let !path = if null (bfJsonPrefix bf) then path0 else bfJsonPrefix bf ++ path0
+  in case bfSource bf of
   NdjsonBatchSource pb idx docStarts ->
     extractNdjsonDouble path (bfActive bf) pb idx docStarts
   CsvBatchSource{} -> case path of
@@ -1024,7 +1064,9 @@ readJsonPathDouble path bf = case bfSource bf of
     _         -> Left (CustomQueryError "Nested JSON paths not supported on MemBatchSource")
 
 readJsonPathInt64 :: [T.Text] -> BatchFrame -> Either QueryError (VP.Vector Int64)
-readJsonPathInt64 path bf = case bfSource bf of
+readJsonPathInt64 path0 bf =
+  let !path = if null (bfJsonPrefix bf) then path0 else bfJsonPrefix bf ++ path0
+  in case bfSource bf of
   NdjsonBatchSource pb idx docStarts ->
     extractNdjsonInt64 path (bfActive bf) pb idx docStarts
   CsvBatchSource{} -> case path of
@@ -1060,7 +1102,9 @@ readJsonPathInt64 path bf = case bfSource bf of
     _         -> Left (CustomQueryError "Nested JSON paths not supported on MemBatchSource")
 
 readJsonPathText :: [T.Text] -> BatchFrame -> Either QueryError (V.Vector T.Text)
-readJsonPathText path bf = case bfSource bf of
+readJsonPathText path0 bf =
+  let !path = if null (bfJsonPrefix bf) then path0 else bfJsonPrefix bf ++ path0
+  in case bfSource bf of
   NdjsonBatchSource pb idx docStarts ->
     extractNdjsonText path (bfActive bf) pb idx docStarts
   CsvBatchSource{} -> case path of
@@ -1094,6 +1138,47 @@ readJsonPathText path bf = case bfSource bf of
   MemBatchSource{} -> case path of
     [colName] -> readColText colName bf
     _         -> Left (CustomQueryError "Nested JSON paths not supported on MemBatchSource")
+
+readJsonPathBool :: [T.Text] -> BatchFrame -> Either QueryError Mask
+readJsonPathBool path0 bf =
+  let !path = if null (bfJsonPrefix bf) then path0 else bfJsonPrefix bf ++ path0
+  in case bfSource bf of
+    NdjsonBatchSource pb idx docStarts -> do
+      m <- extractNdjsonBool path (bfActive bf) pb idx docStarts
+      Right (maskAnd (bfActive bf) m)
+    CsvBatchSource{} -> case path of
+      [colName] -> evalBoolMask colName (bf { bfJsonPrefix = [] })
+      (colName : subPath) -> do
+        rawJsonTexts <- readColText colName (bf { bfJsonPrefix = [] })
+        let !(Mask n activeWs) = bfActive bf
+            !dec = JQ.runObjectQuery (JQ.fieldPath @Bool subPath)
+            !nw  = VP.length activeWs
+        runST $ do
+          mw <- VPM.replicate nw (0 :: Word64)
+          let goW !wIdx
+                | wIdx >= nw = Right . Mask n <$> VP.unsafeFreeze mw
+                | otherwise  =
+                    let !base = wIdx `shiftL` 6
+                        !w0   = VP.unsafeIndex activeWs wIdx
+                        goB !w !acc
+                          | w == 0 = do
+                              VPM.unsafeWrite mw wIdx acc
+                              goW (wIdx + 1)
+                          | otherwise =
+                              let !bit = countTrailingZeros w
+                                  !idx = base + bit
+                                  !jbs = TE.encodeUtf8 (V.unsafeIndex rawJsonTexts idx)
+                              in case decodeJsonCell dec jbs of
+                                   Left err -> pure (Left (JsonSourceError err))
+                                   Right b  ->
+                                     let !acc' = if b then acc .|. (1 `shiftL` bit) else acc
+                                     in goB (w .&. (w - 1)) acc'
+                    in goB w0 0
+          goW 0
+      [] -> Left (CustomQueryError "Empty JSON path")
+    MemBatchSource{} -> case path of
+      [colName] -> evalBoolMask colName (bf { bfJsonPrefix = [] })
+      _         -> Left (CustomQueryError "Nested JSON paths not supported on MemBatchSource")
 
 --------------------------------------------------------------------------------
 -- NDJSON column extractors via talos ObjectQuery (masked — only active rows!)

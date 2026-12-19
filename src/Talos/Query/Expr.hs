@@ -1,9 +1,9 @@
-{-# OPTIONS_GHC -Wno-orphans #-}
-{-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
+{-# OPTIONS_GHC -Wno-orphans #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE FunctionalDependencies #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -13,23 +13,39 @@
 {-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 
--- | Unified, gradually typed column expressions ('Expr') and first-class
--- APL/subobject bitmask expressions ('MaskExpr').
+-- | Gradually typed vectorized column, bitmask, and Mealy-scan expressions
+-- ('Expr', with @type MaskExpr s = Expr s Bool@).
 --
--- Supports three seamless ways to reference columns:
+-- Supports three seamless modes:
 --
--- 1. **Compile-time schema-checked @OverloadedRecordDot@**:
---    @r.price@, @r.exchange@, @r.qty@ via 'HasField' on @RowProxy schema@.
--- 2. **Dynamic escape hatch (gradual typing)**:
---    @r .@ "extra"@ or @dyn \@Double "extra"@ or @#price@ via @OverloadedLabels@.
--- 3. **Nested JSON paths (NDJSON and JSON-embedded-in-CSV)**:
---    @jPath ["user", "tier"]@ or @r.payload .> "user" .> "tier"@.
+-- 1. __Point-free schema-checked labels__ (@#price@, @#exchange@, @#iex@):
+--    under @from \@CorridorLog@, column types are inferred from the schema and
+--    typos fail at compile time.
+-- 2. __Gradual / dynamic exploration__ (@fromAny@ or @dyn "col"@):
+--    under 'AnySchema', @#col@ resolves dynamically with zero upfront schema.
+-- 3. __Nested JSON path stepping__ (@#footnote .: #author@):
+--    works both statically (with @"footnote" ::: Json FootnoteSchema@) and
+--    dynamically on NDJSON or JSON-embedded-in-CSV!
+--
+-- == Example: Unified Expressions, Masks & Scans
+--
+-- @
+-- -- Pure column arithmetic, bitmask predicates, and fused Mealy scans are ALL
+-- -- unified under @Expr s a@ (with @MaskExpr s = Expr s Bool@):
+-- from \@CorridorLog
+--   ≫ #delta_ft   ≔ #interior_ft - #exterior_ft          -- Expr s Double
+--   ≫ #impossible ≔ #delta_ft .> 0.026                   -- Expr s Bool (512-byte Mask!)
+--   ≫ #newHall    ≔ #hallway ⨟ changed                   -- Expr s Bool (Mealy scan!)
+--   ≫ #smooth_dT  ≔ #temp_c  ⨟ diff ⨟ rollingMean 2      -- Fused Mealy scan!
+--   ≫ #seg_steps  ≔ #steps   ⨟ segmented #newHall runSum -- APL segmented scan!
+-- @
 module Talos.Query.Expr
-  ( -- * Column & bitmask expression types
+  ( -- * Unified column, bitmask & scan expression GADT
     Expr(..)
-  , MaskExpr(..)
+  , MaskExpr
   , directColName
-    -- * Column constructors & gradual typing helpers
+  , prefixExprPath
+    -- * Column references & gradual typing helpers
   , colD
   , colI
   , colT
@@ -40,6 +56,8 @@ module Talos.Query.Expr
   , dyn
   , (.@)
   , jPath
+  , (.:)
+  , JsonStep(..)
   , text
   , int64
   , double
@@ -47,8 +65,11 @@ module Talos.Query.Expr
   , optDouble
   , optInt64
   , optText
-    -- * Numeric, casting & APL bitmask-as-arithmetic expressions
+    -- * Numeric, casting, literal & APL indicator expressions
+  , LitExpr(..)
+  , dbl
   , asDouble
+  , ind
   , indicator
   , ifMask
   , coalesceDouble
@@ -57,14 +78,9 @@ module Talos.Query.Expr
   , litDouble
   , litInt64
   , litText
-    -- * First-class bitmask algebra (subobjects of a batch)
+    -- * First-class bitmask predicates & hash-set membership (∈ / inSet)
   , maskAllExpr
   , maskNoneExpr
-  , (.&)
-  , (.|)
-  , (.^)
-  , (.\)
-  , neg
   , (.==)
   , (./=)
   , (.<)
@@ -74,12 +90,27 @@ module Talos.Query.Expr
   , between
   , oneOf
   , startsWith
+  , (∈)
+  , inSet
+  , notInSet
+  , has
+  , present
   , isPresent
   , isMissing
   , isTrue
   , maskWhereDouble
   , maskWhereInt64
   , maskWhereText
+    -- * Column-to-Mealy scan pipe ('⨟', '|>>', 'segmented', 'resetOn')
+  , ScanInputTag(..)
+  , ScanInputVal(..)
+  , SegmentedScan(..)
+  , ResetOnScan(..)
+  , ScanOp(..)
+  , segmented
+  , resetOn
+  , (⨟)
+  , (|>>)
     -- * Vectorized batch evaluation
   , evalDouble
   , evalInt64
@@ -88,45 +119,73 @@ module Talos.Query.Expr
   , evalOptDouble
   , evalOptInt64
   , evalOptText
-    -- * Typeclass for gradually typed 'dyn' / @(.@)@ / @OverloadedRecordDot@
+  , runSingleBatchPrimScan
+  , runSingleBatchSegPrimScan
+  , runSingleBatchBoolScan
+  , runSingleBatchSegBoolScan
+  , runBoolOnBoxed
+    -- * Typeclasses
   , ColExprType(..)
   , CmpExpr(..)
   ) where
 
+import qualified Control.Category as Cat
+import Control.Monad.ST (runST)
 import Data.Bits (countTrailingZeros, shiftL, (.&.), (.|.))
+import qualified Data.ByteString.Short as SBS
+import qualified Data.HashSet as HS
 import Data.Int (Int64)
 import Data.Kind (Type)
 import Data.Proxy (Proxy(..))
-import Talos.Query.Batch
-  ( BatchFrame(..), evalBoolMask, evalDoubleMask, evalEqTextMask, evalInTextMask
-  , evalInt64Mask, evalNonEmptyMask, evalPrefixTextMask, readColBool
-  , readColDouble, readColInt64, readColOptDouble, readColOptInt64
-  , readColOptText, readColText, readJsonPathDouble, readJsonPathInt64
-  , readJsonPathText
-  )
-import Talos.Query.Error (QueryError(..))
-import Talos.Query.Mask
-  ( Mask(..), cmpDoubleBetween, cmpDoubleEq, cmpDoubleGe, cmpDoubleGt
-  , cmpDoubleLe, cmpDoubleLt, cmpDoubleNe, cmpInt64Between, cmpInt64Eq
-  , cmpInt64Ge, cmpInt64Gt, cmpInt64Le, cmpInt64Lt, cmpInt64Ne, maskAnd
-  , maskAndNot, maskFalse, maskIndicatorDouble, maskOr, maskSelectPrim
-  , maskTest, maskXor
-  )
-import Talos.Query.Schema (LookupCol, RowProxy(..))
+import Data.String (IsString(..))
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import qualified Data.Vector.Primitive as VP
+import qualified Data.Vector.Primitive.Mutable as VPM
+import Data.Word (Word64)
 import GHC.OverloadedLabels (IsLabel(..))
 import GHC.Records (HasField(..))
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
+import Talos.Query.Batch
+  ( BatchFrame(..), evalBoolMask, evalDoubleMask, evalEqTextMask, evalInTextMask
+  , evalInt64Mask, evalNonEmptyMask, evalPrefixTextMask, readColDouble
+  , readColInt64, readColOptDouble, readColOptInt64, readColOptText, readColText
+  , readJsonPathBool, readJsonPathDouble, readJsonPathInt64, readJsonPathText
+  )
+import Talos.Query.Error (QueryError(..))
+import Talos.Query.Join (KeySet(..), probeKeySetMask)
+import Talos.Query.Mask
+  ( Boolean(..), Mask(..), maskAnd, maskAndNot, maskFalse, maskIndicatorDouble
+  , maskOr, maskSelectPrim, maskTest, maskXor
+  )
+import Talos.Query.Scan (StatefulScan(..), changed, segmentedScan)
+import Talos.Query.Schema
+  ( Json, Label(..), LookupCol, ResolveCol, RowProxy(..), labelText )
 
 --------------------------------------------------------------------------------
--- 1. Expr GADT (vectorized column expressions over a 4,096-row BatchFrame)
+-- 1. Unified Expr GADT (Columns, Arithmetic, Bitmasks & Mealy Scans)
 --------------------------------------------------------------------------------
 
--- | A typed column expression over a batch with phantom schema @s@.
+-- | First-class bitmask expression: simply a boolean column expression!
+type MaskExpr s = Expr s Bool
+
+-- | Typed column input witness for Mealy scans ('EScan' / 'EScanSeg' / 'EScanRst').
+data ScanInputTag a where
+  SITDouble :: ScanInputTag Double
+  SITInt64  :: ScanInputTag Int64
+  SITText   :: ScanInputTag T.Text
+
+class ScanInputVal a where
+  scanInputTag :: ScanInputTag a
+
+instance ScanInputVal Double where scanInputTag = SITDouble
+instance ScanInputVal Int64  where scanInputTag = SITInt64
+instance ScanInputVal T.Text where scanInputTag = SITText
+
+-- | A typed vectorized column / bitmask / scan expression over schema @s@.
 data Expr (s :: [Type]) a where
-  -- Direct column references (enable raw-byte predicate pushdown & hash GROUP BY!)
+  -- Direct column references
   EColDouble    :: !T.Text -> Expr s Double
   EColInt64     :: !T.Text -> Expr s Int64
   EColText      :: !T.Text -> Expr s T.Text
@@ -135,10 +194,14 @@ data Expr (s :: [Type]) a where
   EColOptInt64  :: !T.Text -> Expr s (Maybe Int64)
   EColOptText   :: !T.Text -> Expr s (Maybe T.Text)
 
-  -- Nested JSON paths (works on NDJSON AND JSON-embedded-inside-CSV cells!)
+  -- Nested JSON object focus (carries path + nested schema for (.:) stepping!)
+  EJsonObj      :: ![T.Text] -> Expr s (Json nested)
+
+  -- Nested JSON leaf paths (works on NDJSON AND JSON-embedded-inside-CSV!)
   EJsonDouble   :: ![T.Text] -> Expr s Double
   EJsonInt64    :: ![T.Text] -> Expr s Int64
   EJsonText     :: ![T.Text] -> Expr s T.Text
+  EJsonBool     :: ![T.Text] -> Expr s Bool
 
   -- Constants
   ELitDouble    :: !Double -> Expr s Double
@@ -162,9 +225,9 @@ data Expr (s :: [Type]) a where
   EAbsI         :: Expr s Int64 -> Expr s Int64
 
   -- APL bitmask-as-arithmetic & branchless selection
-  EIndicator    :: MaskExpr s -> Expr s Double
-  EIfMaskD      :: MaskExpr s -> Expr s Double -> Expr s Double -> Expr s Double
-  EIfMaskI      :: MaskExpr s -> Expr s Int64  -> Expr s Int64  -> Expr s Int64
+  EIndicator    :: Expr s Bool -> Expr s Double
+  EIfMaskD      :: Expr s Bool -> Expr s Double -> Expr s Double -> Expr s Double
+  EIfMaskI      :: Expr s Bool -> Expr s Int64  -> Expr s Int64  -> Expr s Int64
 
   -- Null coalescing
   ECoalesceD    :: !Double -> Expr s (Maybe Double) -> Expr s Double
@@ -174,7 +237,31 @@ data Expr (s :: [Type]) a where
   -- Text mapping
   EMapT         :: (T.Text -> T.Text) -> Expr s T.Text -> Expr s T.Text
 
--- | Extract the raw column name if an 'Expr' is a direct column reference.
+  -- Boolean bitmask algebra (Expr s Bool == MaskExpr s!)
+  MAll          :: Expr s Bool
+  MNone         :: Expr s Bool
+  MAnd          :: !(Expr s Bool) -> !(Expr s Bool) -> Expr s Bool
+  MOr           :: !(Expr s Bool) -> !(Expr s Bool) -> Expr s Bool
+  MXor          :: !(Expr s Bool) -> !(Expr s Bool) -> Expr s Bool
+  MAndNot       :: !(Expr s Bool) -> !(Expr s Bool) -> Expr s Bool
+  MNot          :: !(Expr s Bool) -> Expr s Bool
+  MEqText       :: !(Expr s T.Text) -> !T.Text -> Expr s Bool
+  MInText       :: !(Expr s T.Text) -> ![T.Text] -> Expr s Bool
+  MPrefixText   :: !(Expr s T.Text) -> !T.Text -> Expr s Bool
+  MInKeySet     :: !(Expr s T.Text) -> !KeySet -> Expr s Bool
+  MNonEmpty     :: !T.Text -> Expr s Bool
+  MPredDouble   :: !(Expr s Double) -> !(Double -> Bool) -> Expr s Bool
+  MPredInt64    :: !(Expr s Int64)  -> !(Int64  -> Bool) -> Expr s Bool
+  MPredText     :: !(Expr s T.Text) -> !(T.Text -> Bool) -> Expr s Bool
+  MCmpDD        :: !(Expr s Double) -> !(Double -> Double -> Bool) -> !(Expr s Double) -> Expr s Bool
+  MCmpII        :: !(Expr s Int64)  -> !(Int64  -> Int64  -> Bool) -> !(Expr s Int64)  -> Expr s Bool
+  MCmpTT        :: !(Expr s T.Text) -> !(T.Text -> T.Text -> Bool) -> !(Expr s T.Text) -> Expr s Bool
+
+  -- Stateful streaming Mealy scans (fused by ⨟, cross-batch state managed by ≔ / with!)
+  EScan         :: !(ScanInputTag a) -> !(Expr s a) -> !(StatefulScan a b) -> Expr s b
+  EScanSeg      :: !(ScanInputTag a) -> !(Expr s Bool) -> !(Expr s a) -> !(StatefulScan (Bool, a) b) -> Expr s b
+  EScanRst      :: !(ScanInputTag a) -> !(Expr s T.Text) -> !(Expr s a) -> !(StatefulScan (Bool, a) b) -> Expr s b
+
 {-# INLINE directColName #-}
 directColName :: Expr s a -> Maybe T.Text
 directColName (EColDouble n)    = Just n
@@ -184,7 +271,68 @@ directColName (EColBool n)      = Just n
 directColName (EColOptDouble n) = Just n
 directColName (EColOptInt64 n)  = Just n
 directColName (EColOptText n)   = Just n
+directColName (EJsonObj [n])    = Just n
 directColName _                 = Nothing
+
+-- | Prefix every column/JSON leaf inside an 'Expr' with an outer JSON path.
+prefixExprPath :: [T.Text] -> Expr inner a -> Expr outer a
+prefixExprPath pfx e = case e of
+  EColDouble n     -> EJsonDouble (pfx ++ [n])
+  EColInt64 n      -> EJsonInt64  (pfx ++ [n])
+  EColText n       -> EJsonText   (pfx ++ [n])
+  EColBool n       -> EJsonBool   (pfx ++ [n])
+  EColOptDouble n  -> EColOptDouble (T.intercalate "." (pfx ++ [n]))
+  EColOptInt64 n   -> EColOptInt64  (T.intercalate "." (pfx ++ [n]))
+  EColOptText n    -> EColOptText   (T.intercalate "." (pfx ++ [n]))
+  EJsonObj ps      -> EJsonObj    (pfx ++ ps)
+  EJsonDouble ps   -> EJsonDouble (pfx ++ ps)
+  EJsonInt64 ps    -> EJsonInt64  (pfx ++ ps)
+  EJsonText ps     -> EJsonText   (pfx ++ ps)
+  EJsonBool ps     -> EJsonBool   (pfx ++ ps)
+  ELitDouble c     -> ELitDouble c
+  ELitInt64 c      -> ELitInt64 c
+  ELitText c       -> ELitText c
+  EAsDouble a      -> EAsDouble (prefixExprPath pfx a)
+  EAddD a b        -> EAddD (prefixExprPath pfx a) (prefixExprPath pfx b)
+  ESubD a b        -> ESubD (prefixExprPath pfx a) (prefixExprPath pfx b)
+  EMulD a b        -> EMulD (prefixExprPath pfx a) (prefixExprPath pfx b)
+  EDivD a b        -> EDivD (prefixExprPath pfx a) (prefixExprPath pfx b)
+  ENegD a          -> ENegD (prefixExprPath pfx a)
+  EAbsD a          -> EAbsD (prefixExprPath pfx a)
+  EMapD f a        -> EMapD f (prefixExprPath pfx a)
+  EAddI a b        -> EAddI (prefixExprPath pfx a) (prefixExprPath pfx b)
+  ESubI a b        -> ESubI (prefixExprPath pfx a) (prefixExprPath pfx b)
+  EMulI a b        -> EMulI (prefixExprPath pfx a) (prefixExprPath pfx b)
+  ENegI a          -> ENegI (prefixExprPath pfx a)
+  EAbsI a          -> EAbsI (prefixExprPath pfx a)
+  EIndicator m     -> EIndicator (prefixExprPath pfx m)
+  EIfMaskD m a b   -> EIfMaskD (prefixExprPath pfx m) (prefixExprPath pfx a) (prefixExprPath pfx b)
+  EIfMaskI m a b   -> EIfMaskI (prefixExprPath pfx m) (prefixExprPath pfx a) (prefixExprPath pfx b)
+  ECoalesceD d a   -> ECoalesceD d (prefixExprPath pfx a)
+  ECoalesceI d a   -> ECoalesceI d (prefixExprPath pfx a)
+  ECoalesceT d a   -> ECoalesceT d (prefixExprPath pfx a)
+  EMapT f a        -> EMapT f (prefixExprPath pfx a)
+  MAll             -> MAll
+  MNone            -> MNone
+  MAnd a b         -> MAnd (prefixExprPath pfx a) (prefixExprPath pfx b)
+  MOr a b          -> MOr  (prefixExprPath pfx a) (prefixExprPath pfx b)
+  MXor a b         -> MXor (prefixExprPath pfx a) (prefixExprPath pfx b)
+  MAndNot a b      -> MAndNot (prefixExprPath pfx a) (prefixExprPath pfx b)
+  MNot a           -> MNot (prefixExprPath pfx a)
+  MEqText a t      -> MEqText (prefixExprPath pfx a) t
+  MInText a ts     -> MInText (prefixExprPath pfx a) ts
+  MPrefixText a t  -> MPrefixText (prefixExprPath pfx a) t
+  MInKeySet a ks   -> MInKeySet (prefixExprPath pfx a) ks
+  MNonEmpty n      -> MNonEmpty (T.intercalate "." (pfx ++ [n]))
+  MPredDouble a p  -> MPredDouble (prefixExprPath pfx a) p
+  MPredInt64 a p   -> MPredInt64  (prefixExprPath pfx a) p
+  MPredText a p    -> MPredText   (prefixExprPath pfx a) p
+  MCmpDD a p b     -> MCmpDD (prefixExprPath pfx a) p (prefixExprPath pfx b)
+  MCmpII a p b     -> MCmpII (prefixExprPath pfx a) p (prefixExprPath pfx b)
+  MCmpTT a p b     -> MCmpTT (prefixExprPath pfx a) p (prefixExprPath pfx b)
+  EScan tag a sc   -> EScan tag (prefixExprPath pfx a) sc
+  EScanSeg tag m a sc -> EScanSeg tag (prefixExprPath pfx m) (prefixExprPath pfx a) sc
+  EScanRst tag k a sc -> EScanRst tag (prefixExprPath pfx k) (prefixExprPath pfx a) sc
 
 instance Num (Expr s Double) where
   (+)         = EAddD
@@ -209,11 +357,20 @@ instance Num (Expr s Int64) where
   signum      = id
   fromInteger = ELitInt64 . fromInteger
 
+instance IsString (Expr s T.Text) where
+  fromString = ELitText . T.pack
+
+instance Boolean (Expr s Bool) where
+  bAnd    = MAnd
+  bOr     = MOr
+  bXor    = MXor
+  bAndNot = MAndNot
+  bNot    = MNot
+
 --------------------------------------------------------------------------------
--- 2. Gradual Typing: ColExprType, HasField (r.price), IsLabel (#price), (.@)
+-- 2. Gradual Typing: ColExprType, IsLabel (#col), HasField (r.col), (.:)
 --------------------------------------------------------------------------------
 
--- | Types that have a native vectorized columnar representation.
 class ColExprType a where
   namedColExpr :: T.Text -> Expr s a
   jsonPathExpr :: [T.Text] -> Expr s a
@@ -232,8 +389,7 @@ instance ColExprType T.Text where
 
 instance ColExprType Bool where
   namedColExpr = EColBool
-  jsonPathExpr [n] = EColBool n
-  jsonPathExpr ns  = EColBool (T.intercalate "." ns)
+  jsonPathExpr = EJsonBool
 
 instance ColExprType (Maybe Double) where
   namedColExpr = EColOptDouble
@@ -250,57 +406,93 @@ instance ColExprType (Maybe T.Text) where
   jsonPathExpr [n] = EColOptText n
   jsonPathExpr ns  = EColOptText (T.intercalate "." ns)
 
--- | Compile-time checked @OverloadedRecordDot@ access on @RowProxy s@:
--- @r.price@ automatically resolves @LookupCol "price" s ~ Double@!
+instance ColExprType (Json nested) where
+  namedColExpr n = EJsonObj [n]
+  jsonPathExpr   = EJsonObj
+
+-- | Schema-checked point-free @OverloadedLabels@ on 'Expr':
+-- works uniformly for @Double@, @Int64@, @Text@, @Bool@ (masks!), @Maybe a@,
+-- and @Json nested@ — ONE single instance, zero ambiguity!
+instance (KnownSymbol name, ResolveCol name s a, ColExprType a) => IsLabel name (Expr s a) where
+  {-# INLINE fromLabel #-}
+  fromLabel = namedColExpr (T.pack (symbolVal (Proxy @name)))
+
+-- | Optional @OverloadedRecordDot@ access on @RowProxy s@ (@r.price@).
 instance (KnownSymbol name, LookupCol name s ~ a, ColExprType a)
       => HasField name (RowProxy s) (Expr s a) where
   {-# INLINE getField #-}
   getField _ = namedColExpr (T.pack (symbolVal (Proxy @name)))
 
--- | Dynamic @OverloadedLabels@ access (@#price@) — works on any schema @s@!
-instance (KnownSymbol name, ColExprType a) => IsLabel name (Expr s a) where
-  {-# INLINE fromLabel #-}
-  fromLabel = namedColExpr (T.pack (symbolVal (Proxy @name)))
+-- | Lensy left-to-right JSON path stepping: @#footnote .: #author@!
+-- Works both statically (when @#footnote :: Expr s (Json FootnoteSchema)@) and
+-- dynamically under @fromAny@!
+class JsonStep s nested (field :: Symbol) a where
+  stepJson :: Expr s (Json nested) -> Label field -> Expr s a
 
--- | Dynamic column escape hatch: @dyn \@Double "untyped_col"@.
+instance (KnownSymbol field, ResolveCol field nested a, ColExprType a)
+      => JsonStep s nested field a where
+  {-# INLINE stepJson #-}
+  stepJson (EJsonObj pfx) lbl = jsonPathExpr (pfx ++ [labelText lbl])
+  stepJson _              lbl = jsonPathExpr [labelText lbl]
+
+infixl 9 .:
+{-# INLINE (.:) #-}
+(.:) :: JsonStep s nested field a => Expr s (Json nested) -> Label field -> Expr s a
+(.:) = stepJson
+
+-- | Dynamic column escape hatch: @dyn "untyped_col"@.
 {-# INLINE dyn #-}
 dyn :: ColExprType a => T.Text -> Expr s a
 dyn = namedColExpr
 
--- | Infix gradual-typing escape hatch on a 'RowProxy': @r .@ "extra_col"@.
 infixl 9 .@
 {-# INLINE (.@) #-}
 (.@) :: ColExprType a => RowProxy s -> T.Text -> Expr s a
 (.@) _ = namedColExpr
 
--- | Nested JSON path expression (works on NDJSON and JSON-inside-CSV!):
--- @jPath \@T.Text ["user", "tier"]@ or @jPath \@Double ["payload", "metrics", "latency"]@.
 {-# INLINE jPath #-}
 jPath :: ColExprType a => [T.Text] -> Expr s a
 jPath = jsonPathExpr
 
--- | Extend a JSON path expression left-to-right: @jPath ["payload"] .> "user"@.
--- (Note: use '(.>)' for numeric greater-than; for JSON path stepping see 'jPath'.)
-
 -- Explicit typed column constructors & narrowing witnesses
-colD :: T.Text -> Expr s Double;        colD = EColDouble
-colI :: T.Text -> Expr s Int64;         colI = EColInt64
-colT :: T.Text -> Expr s T.Text;        colT = EColText
-colB :: T.Text -> Expr s Bool;          colB = EColBool
+colD :: T.Text -> Expr s Double;            colD = EColDouble
+colI :: T.Text -> Expr s Int64;             colI = EColInt64
+colT :: T.Text -> Expr s T.Text;            colT = EColText
+colB :: T.Text -> Expr s Bool;              colB = EColBool
 colOptD :: T.Text -> Expr s (Maybe Double); colOptD = EColOptDouble
 colOptI :: T.Text -> Expr s (Maybe Int64);  colOptI = EColOptInt64
 colOptT :: T.Text -> Expr s (Maybe T.Text); colOptT = EColOptText
 
-text      :: Expr s T.Text -> Expr s T.Text;              text      = id
-int64     :: Expr s Int64  -> Expr s Int64;               int64     = id
-double    :: Expr s Double -> Expr s Double;              double    = id
-bool      :: Expr s Bool   -> Expr s Bool;                bool      = id
+text      :: Expr s T.Text -> Expr s T.Text;                 text      = id
+int64     :: Expr s Int64  -> Expr s Int64;                  int64     = id
+double    :: Expr s Double -> Expr s Double;                 double    = id
+bool      :: Expr s Bool   -> Expr s Bool;                   bool      = id
 optDouble :: Expr s (Maybe Double) -> Expr s (Maybe Double); optDouble = id
 optInt64  :: Expr s (Maybe Int64)  -> Expr s (Maybe Int64);  optInt64  = id
 optText   :: Expr s (Maybe T.Text) -> Expr s (Maybe T.Text); optText   = id
 
+-- | Lift a runtime Haskell value into a constant 'Expr' (@lit thresh@, @lit sym@).
+class LitExpr a where
+  lit :: a -> Expr s a
+
+instance LitExpr Double where lit = ELitDouble
+instance LitExpr Int64  where lit = ELitInt64
+instance LitExpr T.Text where lit = ELitText
+
+-- | Concise Int64 -> Double cast (@#price * dbl #qty@).
+{-# INLINE dbl #-}
+dbl :: Expr s Int64 -> Expr s Double
+dbl = EAsDouble
+
 asDouble :: Expr s Int64 -> Expr s Double; asDouble = EAsDouble
-indicator :: MaskExpr s -> Expr s Double;  indicator = EIndicator
+
+-- | APL boolean-as-0.0/1.0 indicator expression (@ind (#iex ∧ #big) * #notional@).
+{-# INLINE ind #-}
+ind :: MaskExpr s -> Expr s Double
+ind = EIndicator
+
+indicator :: MaskExpr s -> Expr s Double; indicator = EIndicator
+
 ifMask :: MaskExpr s -> Expr s Double -> Expr s Double -> Expr s Double
 ifMask = EIfMaskD
 
@@ -313,125 +505,77 @@ litInt64  :: Int64  -> Expr s Int64;  litInt64  = ELitInt64
 litText   :: T.Text -> Expr s T.Text; litText   = ELitText
 
 --------------------------------------------------------------------------------
--- 3. First-Class Bitmask Expressions ('MaskExpr s')
+-- 3. Bitmask Predicates & Hash-Set Membership ('∈' / 'inSet')
 --------------------------------------------------------------------------------
 
--- | A composable subobject / bitmask expression over a batch with schema @s@.
--- Compiles directly to raw-byte pushdown masks on direct columns and
--- 64-row-per-word Boolean algebra (@.&@, @.|@, @.^@, @neg@).
-data MaskExpr (s :: [Type])
-  = MAll
-  | MNone
-  | MAnd !(MaskExpr s) !(MaskExpr s)
-  | MOr  !(MaskExpr s) !(MaskExpr s)
-  | MXor !(MaskExpr s) !(MaskExpr s)
-  | MAndNot !(MaskExpr s) !(MaskExpr s)
-  | MNot !(MaskExpr s)
-  -- Raw-byte fast-path predicates
-  | MEqText     !(Expr s T.Text) !T.Text
-  | MInText     !(Expr s T.Text) ![T.Text]
-  | MPrefixText !(Expr s T.Text) !T.Text
-  | MNonEmpty   !T.Text
-  | MIsTrue     !(Expr s Bool)
-  -- Numeric predicates (push down to raw bytes when Expr is a direct column!)
-  | MPredDouble !(Expr s Double) !(Double -> Bool)
-  | MPredInt64  !(Expr s Int64)  !(Int64  -> Bool)
-  | MPredText   !(Expr s T.Text) !(T.Text -> Bool)
-  -- Binary column-to-column numeric comparisons (e.g. r.bid .< r.ask)
-  | MCmpDD      !(Expr s Double) !(Double -> Double -> Bool) !(Expr s Double)
-  | MCmpII      !(Expr s Int64)  !(Int64  -> Int64  -> Bool) !(Expr s Int64)
+maskAllExpr :: MaskExpr s;  maskAllExpr  = MAll
+maskNoneExpr :: MaskExpr s; maskNoneExpr = MNone
 
-maskAllExpr :: MaskExpr s
-maskAllExpr = MAll
-
-maskNoneExpr :: MaskExpr s
-maskNoneExpr = MNone
-
-infixr 3 .&
-infixr 2 .|
-infixr 2 .^
-infixl 3 .\
-
--- | Subobject meet (bitmask AND — short-circuits raw-byte evaluation!).
-(.&) :: MaskExpr s -> MaskExpr s -> MaskExpr s
-(.&) = MAnd
-
--- | Subobject join (bitmask OR).
-(.|) :: MaskExpr s -> MaskExpr s -> MaskExpr s
-(.|) = MOr
-
--- | Symmetric difference (bitmask XOR).
-(.^) :: MaskExpr s -> MaskExpr s -> MaskExpr s
-(.^) = MXor
-
--- | Subobject relative difference (@m1 .\\ m2 = m1 .& neg m2@).
-(.\) :: MaskExpr s -> MaskExpr s -> MaskExpr s
-(.\) = MAndNot
-
--- | Subobject complement relative to the current active mask.
-neg :: MaskExpr s -> MaskExpr s
-neg = MNot
-
--- | Polymorphic comparison operators working seamlessly on @Double@, @Int64@,
--- and @T.Text@ column expressions.
+-- | Polymorphic comparisons supporting BOTH literals (@#price .> 180@,
+-- @#exchange .== "IEX"@) AND column-vs-column (@#interior_ft .> #exterior_ft@)!
+-- When the RHS is a literal, automatically compiles to the zero-allocation
+-- raw-byte predicate fast path!
 class CmpExpr a where
-  cmpEq :: Expr s a -> a -> MaskExpr s
-  cmpNe :: Expr s a -> a -> MaskExpr s
-  cmpLt :: Expr s a -> a -> MaskExpr s
-  cmpLe :: Expr s a -> a -> MaskExpr s
-  cmpGt :: Expr s a -> a -> MaskExpr s
-  cmpGe :: Expr s a -> a -> MaskExpr s
-  cmpBetween :: Expr s a -> (a, a) -> MaskExpr s
+  cmpEq :: Expr s a -> Expr s a -> MaskExpr s
+  cmpNe :: Expr s a -> Expr s a -> MaskExpr s
+  cmpLt :: Expr s a -> Expr s a -> MaskExpr s
+  cmpLe :: Expr s a -> Expr s a -> MaskExpr s
+  cmpGt :: Expr s a -> Expr s a -> MaskExpr s
+  cmpGe :: Expr s a -> Expr s a -> MaskExpr s
 
 instance CmpExpr T.Text where
-  cmpEq = MEqText
-  cmpNe e t = MNot (MEqText e t)
-  cmpLt e t = MPredText e (< t)
-  cmpLe e t = MPredText e (<= t)
-  cmpGt e t = MPredText e (> t)
-  cmpGe e t = MPredText e (>= t)
-  cmpBetween e (lo, hi) = MPredText e (\x -> x >= lo && x <= hi)
+  cmpEq e (ELitText t) = MEqText e t
+  cmpEq a b            = MCmpTT a (==) b
+  cmpNe e (ELitText t) = MNot (MEqText e t)
+  cmpNe a b            = MCmpTT a (/=) b
+  cmpLt e (ELitText t) = MPredText e (< t)
+  cmpLt a b            = MCmpTT a (<) b
+  cmpLe e (ELitText t) = MPredText e (<= t)
+  cmpLe a b            = MCmpTT a (<=) b
+  cmpGt e (ELitText t) = MPredText e (> t)
+  cmpGt a b            = MCmpTT a (>) b
+  cmpGe e (ELitText t) = MPredText e (>= t)
+  cmpGe a b            = MCmpTT a (>=) b
 
 instance CmpExpr Int64 where
-  cmpEq e !v = MPredInt64 e (== v)
-  cmpNe e !v = MPredInt64 e (/= v)
-  cmpLt e !v = MPredInt64 e (< v)
-  cmpLe e !v = MPredInt64 e (<= v)
-  cmpGt e !v = MPredInt64 e (> v)
-  cmpGe e !v = MPredInt64 e (>= v)
-  cmpBetween e (!lo, !hi) = MPredInt64 e (\x -> x >= lo && x <= hi)
+  cmpEq e (ELitInt64 !v) = MPredInt64 e (== v)
+  cmpEq a b              = MCmpII a (==) b
+  cmpNe e (ELitInt64 !v) = MPredInt64 e (/= v)
+  cmpNe a b              = MCmpII a (/=) b
+  cmpLt e (ELitInt64 !v) = MPredInt64 e (< v)
+  cmpLt a b              = MCmpII a (<) b
+  cmpLe e (ELitInt64 !v) = MPredInt64 e (<= v)
+  cmpLe a b              = MCmpII a (<=) b
+  cmpGt e (ELitInt64 !v) = MPredInt64 e (> v)
+  cmpGt a b              = MCmpII a (>) b
+  cmpGe e (ELitInt64 !v) = MPredInt64 e (>= v)
+  cmpGe a b              = MCmpII a (>=) b
 
 instance CmpExpr Double where
-  cmpEq e !v = MPredDouble e (== v)
-  cmpNe e !v = MPredDouble e (/= v)
-  cmpLt e !v = MPredDouble e (< v)
-  cmpLe e !v = MPredDouble e (<= v)
-  cmpGt e !v = MPredDouble e (> v)
-  cmpGe e !v = MPredDouble e (>= v)
-  cmpBetween e (!lo, !hi) = MPredDouble e (\x -> x >= lo && x <= hi)
+  cmpEq e (ELitDouble !v) = MPredDouble e (== v)
+  cmpEq a b               = MCmpDD a (==) b
+  cmpNe e (ELitDouble !v) = MPredDouble e (/= v)
+  cmpNe a b               = MCmpDD a (/=) b
+  cmpLt e (ELitDouble !v) = MPredDouble e (< v)
+  cmpLt a b               = MCmpDD a (<) b
+  cmpLe e (ELitDouble !v) = MPredDouble e (<= v)
+  cmpLe a b               = MCmpDD a (<=) b
+  cmpGt e (ELitDouble !v) = MPredDouble e (> v)
+  cmpGt a b               = MCmpDD a (>) b
+  cmpGe e (ELitDouble !v) = MPredDouble e (>= v)
+  cmpGe a b               = MCmpDD a (>=) b
 
-infix 4 .==, ./=, .<, .<=, .>, .>=
+infix 4 .==, ./=, .<, .<=, .>, .>=, ∈
 
-(.==) :: CmpExpr a => Expr s a -> a -> MaskExpr s
-(.==) = cmpEq
+(.==) :: CmpExpr a => Expr s a -> Expr s a -> MaskExpr s; (.==) = cmpEq
+(./=) :: CmpExpr a => Expr s a -> Expr s a -> MaskExpr s; (./=) = cmpNe
+(.<)  :: CmpExpr a => Expr s a -> Expr s a -> MaskExpr s; (.<)  = cmpLt
+(.<=) :: CmpExpr a => Expr s a -> Expr s a -> MaskExpr s; (.<=) = cmpLe
+(.>)  :: CmpExpr a => Expr s a -> Expr s a -> MaskExpr s; (.>)  = cmpGt
+(.>=) :: CmpExpr a => Expr s a -> Expr s a -> MaskExpr s; (.>=) = cmpGe
 
-(./=) :: CmpExpr a => Expr s a -> a -> MaskExpr s
-(./=) = cmpNe
-
-(.<) :: CmpExpr a => Expr s a -> a -> MaskExpr s
-(.<) = cmpLt
-
-(.<=) :: CmpExpr a => Expr s a -> a -> MaskExpr s
-(.<=) = cmpLe
-
-(.>) :: CmpExpr a => Expr s a -> a -> MaskExpr s
-(.>) = cmpGt
-
-(.>=) :: CmpExpr a => Expr s a -> a -> MaskExpr s
-(.>=) = cmpGe
-
-between :: CmpExpr a => Expr s a -> (a, a) -> MaskExpr s
-between = cmpBetween
+between :: CmpExpr a => Expr s a -> (Expr s a, Expr s a) -> MaskExpr s
+between e (lo, hi) = (e .>= lo) `MAnd` (e .<= hi)
 
 oneOf :: Expr s T.Text -> [T.Text] -> MaskExpr s
 oneOf = MInText
@@ -439,53 +583,152 @@ oneOf = MInText
 startsWith :: Expr s T.Text -> T.Text -> MaskExpr s
 startsWith = MPrefixText
 
-isPresent :: Expr s a -> MaskExpr s
-isPresent e = case directColName e of
-  Just n  -> MNonEmpty n
-  Nothing -> MAll
+-- | First-class O(1) hash-set bitmask membership (@#symbol ∈ sp500@).
+{-# INLINE (∈) #-}
+(∈) :: Expr s T.Text -> KeySet -> MaskExpr s
+(∈) = MInKeySet
 
-isMissing :: Expr s a -> MaskExpr s
+-- | ASCII alias for '∈': @#symbol \`inSet\` sp500@.
+{-# INLINE inSet #-}
+inSet :: Expr s T.Text -> KeySet -> MaskExpr s
+inSet = MInKeySet
+
+-- | Anti-set bitmask membership: @#symbol \`notInSet\` blocklist@.
+{-# INLINE notInSet #-}
+notInSet :: Expr s T.Text -> KeySet -> MaskExpr s
+notInSet e ks = MNot (MInKeySet e ks)
+
+-- | Schema-checked non-null / non-empty check: @has #note@!
+{-# INLINE has #-}
+has :: KnownSymbol name => Label name -> MaskExpr s
+has lbl = MNonEmpty (labelText lbl)
+
+-- | Dynamic non-null / non-empty check by column name.
+{-# INLINE present #-}
+present :: T.Text -> MaskExpr s
+present = MNonEmpty
+
+isPresent :: Expr s (Maybe a) -> MaskExpr s
+isPresent (EColOptDouble n) = MNonEmpty n
+isPresent (EColOptInt64 n)  = MNonEmpty n
+isPresent (EColOptText n)   = MNonEmpty n
+isPresent _                 = MAll
+
+isMissing :: Expr s (Maybe a) -> MaskExpr s
 isMissing = MNot . isPresent
 
+-- | Identity helper (since @MaskExpr s ~ Expr s Bool@, boolean columns like
+-- @#footnote .: #unreliable@ can be used directly as masks!).
+{-# INLINE isTrue #-}
 isTrue :: Expr s Bool -> MaskExpr s
-isTrue = MIsTrue
+isTrue = id
 
-maskWhereDouble :: Expr s Double -> (Double -> Bool) -> MaskExpr s
-maskWhereDouble = MPredDouble
+maskWhereDouble :: (Double -> Bool) -> Expr s Double -> MaskExpr s
+maskWhereDouble p e = MPredDouble e p
 
-maskWhereInt64 :: Expr s Int64 -> (Int64 -> Bool) -> MaskExpr s
-maskWhereInt64 = MPredInt64
+maskWhereInt64 :: (Int64 -> Bool) -> Expr s Int64 -> MaskExpr s
+maskWhereInt64 p e = MPredInt64 e p
 
-maskWhereText :: Expr s T.Text -> (T.Text -> Bool) -> MaskExpr s
-maskWhereText = MPredText
+maskWhereText :: (T.Text -> Bool) -> Expr s T.Text -> MaskExpr s
+maskWhereText p e = MPredText e p
 
 --------------------------------------------------------------------------------
--- 4. Vectorized Evaluation over a 4,096-row BatchFrame
+-- 4. Column-to-Mealy Streaming Scans ('⨟', '|>>', 'segmented', 'resetOn')
 --------------------------------------------------------------------------------
 
--- | Evaluate a 'MaskExpr' to a packed 512-byte 'Mask' (guaranteed sub-mask of 'bfActive').
--- Short-circuits 'MAnd': evaluating the left side shrinks 'bfActive' before
--- evaluating the right side, so selective filters avoid parsing rejected rows!
+-- | APL segmented scan specification: reset the inner 'StatefulScan' whenever
+-- the boundary 'MaskExpr' is True (@#steps ⨟ segmented #newHall runSum@).
+data SegmentedScan (s :: [Type]) a b = SegmentedScan !(MaskExpr s) !(StatefulScan a b)
+
+-- | Convenience wrapper: reset a 'StatefulScan' whenever a text key column changes
+-- (@#steps ⨟ resetOn #hallway runSum@).
+data ResetOnScan (s :: [Type]) a b = ResetOnScan !(Expr s T.Text) !(StatefulScan a b)
+
+{-# INLINE segmented #-}
+segmented :: MaskExpr s -> StatefulScan a b -> SegmentedScan s a b
+segmented = SegmentedScan
+
+{-# INLINE resetOn #-}
+resetOn :: Expr s T.Text -> StatefulScan a b -> ResetOnScan s a b
+resetOn = ResetOnScan
+
+-- | Right-hand side operator of the column-to-Mealy scan pipe ('⨟'):
+--
+-- * @#hallway ⨟ changed@
+-- * @#temp_c  ⨟ diff ⨟ rollingMean 3@ (fuses into ONE single Mealy pass!)
+-- * @#steps   ⨟ segmented #newHall runSum@
+-- * @#steps   ⨟ resetOn #hallway runSum@
+class ScanOp (s :: [Type]) a b op | op -> a b where
+  applyScanOp :: ScanInputTag a -> Expr s a -> op -> Expr s b
+
+instance (a ~ a', b ~ b') => ScanOp s a b (StatefulScan a' b') where
+  {-# INLINE applyScanOp #-}
+  applyScanOp tag e sc = case e of
+    EScan    t0 src s1 -> EScan    t0 src (sc Cat.. s1)
+    EScanSeg t0 m src s1 -> EScanSeg t0 m src (sc Cat.. s1)
+    EScanRst t0 k src s1 -> EScanRst t0 k src (sc Cat.. s1)
+    _                    -> EScan    tag e sc
+
+instance (s ~ s', a ~ a', b ~ b') => ScanOp s a b (SegmentedScan s' a' b') where
+  {-# INLINE applyScanOp #-}
+  applyScanOp tag e (SegmentedScan me sc) = EScanSeg tag me e (segmentedScan sc)
+
+instance (s ~ s', a ~ a', b ~ b') => ScanOp s a b (ResetOnScan s' a' b') where
+  {-# INLINE applyScanOp #-}
+  applyScanOp tag e (ResetOnScan kExpr sc) = EScanRst tag kExpr e (segmentedScan sc)
+
+-- | Left-to-right column-to-Mealy scan pipe (Unicode).
+-- LHS is concrete @Expr s a@, so GHC immediately resolves @#col@ from the schema
+-- and infers polymorphic scans like @diff@ and @runSum@ with ZERO annotations!
+infixl 3 ⨟
+{-# INLINE (⨟) #-}
+(⨟) :: (ScanInputVal a, ScanOp s a b op) => Expr s a -> op -> Expr s b
+(⨟) = applyScanOp scanInputTag
+
+-- | ASCII alias for '⨟'.
+infixl 3 |>>
+{-# INLINE (|>>) #-}
+(|>>) :: (ScanInputVal a, ScanOp s a b op) => Expr s a -> op -> Expr s b
+(|>>) = (⨟)
+
+--------------------------------------------------------------------------------
+-- 5. Vectorized Batch Evaluators
+--------------------------------------------------------------------------------
+
 evalMask :: MaskExpr s -> BatchFrame -> Either QueryError Mask
 evalMask expr bf = case expr of
-  MAll  -> Right (bfActive bf)
-  MNone -> Right (maskFalse (bfLen bf))
+  EColBool name ->
+    evalBoolMask name bf
+  EJsonBool path ->
+    readJsonPathBool path bf
+  MAll ->
+    Right (bfActive bf)
+  MNone ->
+    Right (maskFalse (bfLen bf))
   MAnd a b -> do
-    m1 <- evalMask a bf
-    -- Short-circuit: narrow bfActive to m1 before evaluating b!
-    evalMask b (bf { bfActive = m1 })
+    ma <- evalMask a bf
+    if maskTestEmpty ma
+      then Right ma
+      else evalMask b (bf { bfActive = ma })
   MOr a b -> do
-    m1 <- evalMask a bf
-    m2 <- evalMask b bf
-    Right (maskOr m1 m2)
+    ma <- evalMask a bf
+    let !remMask = maskAndNot (bfActive bf) ma
+    if maskTestEmpty remMask
+      then Right ma
+      else do
+        mb <- evalMask b (bf { bfActive = remMask })
+        Right (maskOr ma mb)
   MXor a b -> do
-    m1 <- evalMask a bf
-    m2 <- evalMask b bf
-    Right (maskAnd (bfActive bf) (maskXor m1 m2))
+    ma <- evalMask a bf
+    mb <- evalMask b bf
+    Right (maskAnd (bfActive bf) (maskXor ma mb))
   MAndNot a b -> do
-    m1 <- evalMask a bf
-    m2 <- evalMask b (bf { bfActive = m1 })
-    Right (maskAndNot m1 m2)
+    ma <- evalMask a bf
+    if maskTestEmpty ma
+      then Right ma
+      else do
+        mb <- evalMask b (bf { bfActive = ma })
+        Right (maskAndNot ma mb)
   MNot a -> do
     m <- evalMask a bf
     Right (maskAndNot (bfActive bf) m)
@@ -504,10 +747,14 @@ evalMask expr bf = case expr of
   MPrefixText e pfx -> do
     tv <- evalText e bf
     Right (evalTextMaskActive (pfx `T.isPrefixOf`) (bfActive bf) tv)
+  MInKeySet (EColText name) ks ->
+    probeKeySetMask ks name bf
+  MInKeySet e ks -> do
+    tv <- evalText e bf
+    let !set = unKeySet ks
+    Right (evalTextMaskActive (\t -> HS.member (SBS.toShort (TE.encodeUtf8 t)) set) (bfActive bf) tv)
   MNonEmpty name ->
     evalNonEmptyMask name bf
-  MIsTrue (EColBool name) ->
-    evalBoolMask name bf
   MPredInt64 (EColInt64 name) p ->
     evalInt64Mask name p bf
   MPredInt64 e p -> do
@@ -532,6 +779,24 @@ evalMask expr bf = case expr of
     v1 <- evalInt64 e1 bf
     v2 <- evalInt64 e2 bf
     Right (evalBinPrimMaskActive p (bfActive bf) v1 v2)
+  MCmpTT e1 p e2 -> do
+    v1 <- evalText e1 bf
+    v2 <- evalText e2 bf
+    Right (evalBinBoxedMaskActive p (bfActive bf) v1 v2)
+  EScan tag src (StatefulScan s0 step) ->
+    snd <$> runSingleBatchBoolScan tag src s0 step bf
+  EScanSeg tag me src (StatefulScan s0 step) -> do
+    bMask <- evalMask me bf
+    snd <$> runSingleBatchSegBoolScan tag bMask src s0 step bf
+  EScanRst tag kExpr src (StatefulScan s0 step) -> do
+    kv <- evalText kExpr bf
+    case changed @T.Text of
+      StatefulScan c0 stepC ->
+        let (_, bMask) = runBoolOnBoxed (bfActive bf) kv c0 stepC
+        in snd <$> runSingleBatchSegBoolScan tag bMask src s0 step bf
+
+maskTestEmpty :: Mask -> Bool
+maskTestEmpty (Mask _ ws) = VP.all (== 0) ws
 
 evalTextMaskActive :: (T.Text -> Bool) -> Mask -> V.Vector T.Text -> Mask
 evalTextMaskActive p (Mask n activeWs) tv =
@@ -577,7 +842,23 @@ evalBinPrimMaskActive p (Mask n activeWs) v1 v2 =
               in go (w .&. (w - 1)) acc'
     in go w0 0
 
--- | Evaluate a @Double@ column expression into a dense unboxed 'VP.Vector Double'.
+{-# INLINE evalBinBoxedMaskActive #-}
+evalBinBoxedMaskActive :: (a -> a -> Bool) -> Mask -> V.Vector a -> V.Vector a -> Mask
+evalBinBoxedMaskActive p (Mask n activeWs) v1 v2 =
+  Mask n $ VP.generate (VP.length activeWs) $ \wIdx ->
+    let !base = wIdx `shiftL` 6
+        !w0   = VP.unsafeIndex activeWs wIdx
+        go !w !acc
+          | w == 0    = acc
+          | otherwise =
+              let !bit = countTrailingZeros w
+                  !idx = base + bit
+                  !acc' = if p (V.unsafeIndex v1 idx) (V.unsafeIndex v2 idx)
+                            then acc .|. (1 `shiftL` bit)
+                            else acc
+              in go (w .&. (w - 1)) acc'
+    in go w0 0
+
 evalDouble :: Expr s Double -> BatchFrame -> Either QueryError (VP.Vector Double)
 evalDouble expr bf = case expr of
   EColDouble name  -> readColDouble name bf
@@ -596,8 +877,18 @@ evalDouble expr bf = case expr of
   ECoalesceD def e -> do
     (v, valid) <- evalOptDouble e bf
     Right $ VP.generate (bfLen bf) (\i -> if maskTest valid i then VP.unsafeIndex v i else def)
+  EScan tag src (StatefulScan s0 step) ->
+    snd <$> runSingleBatchPrimScan tag src s0 step bf 0.0
+  EScanSeg tag me src (StatefulScan s0 step) -> do
+    bMask <- evalMask me bf
+    snd <$> runSingleBatchSegPrimScan tag bMask src s0 step bf 0.0
+  EScanRst tag kExpr src (StatefulScan s0 step) -> do
+    kv <- evalText kExpr bf
+    case changed @T.Text of
+      StatefulScan c0 stepC ->
+        let (_, bMask) = runBoolOnBoxed (bfActive bf) kv c0 stepC
+        in snd <$> runSingleBatchSegPrimScan tag bMask src s0 step bf 0.0
 
--- | Evaluate an @Int64@ column expression into a dense unboxed 'VP.Vector Int64'.
 evalInt64 :: Expr s Int64 -> BatchFrame -> Either QueryError (VP.Vector Int64)
 evalInt64 expr bf = case expr of
   EColInt64 name  -> readColInt64 name bf
@@ -612,21 +903,217 @@ evalInt64 expr bf = case expr of
   ECoalesceI def e -> do
     (v, valid) <- evalOptInt64 e bf
     Right $ VP.generate (bfLen bf) (\i -> if maskTest valid i then VP.unsafeIndex v i else def)
+  EScan tag src (StatefulScan s0 step) ->
+    snd <$> runSingleBatchPrimScan tag src s0 step bf 0
+  EScanSeg tag me src (StatefulScan s0 step) -> do
+    bMask <- evalMask me bf
+    snd <$> runSingleBatchSegPrimScan tag bMask src s0 step bf 0
+  EScanRst tag kExpr src (StatefulScan s0 step) -> do
+    kv <- evalText kExpr bf
+    case changed @T.Text of
+      StatefulScan c0 stepC ->
+        let (_, bMask) = runBoolOnBoxed (bfActive bf) kv c0 stepC
+        in snd <$> runSingleBatchSegPrimScan tag bMask src s0 step bf 0
 
--- | Evaluate a @Text@ column expression into a 'V.Vector T.Text'.
 evalText :: Expr s T.Text -> BatchFrame -> Either QueryError (V.Vector T.Text)
 evalText expr bf = case expr of
-  EColText name   -> readColText name bf
-  EJsonText path  -> readJsonPathText path bf
-  ELitText c      -> Right (V.replicate (bfLen bf) c)
-  EMapT f a       -> V.map f <$> evalText a bf
+  EColText name    -> readColText name bf
+  EJsonText path   -> readJsonPathText path bf
+  ELitText c       -> Right (V.replicate (bfLen bf) c)
+  EMapT f a        -> V.map f <$> evalText a bf
   ECoalesceT def e -> V.map (maybe def id) <$> evalOptText e bf
+  EScan{}          -> Left (CustomQueryError "Text-producing scans are not supported in evalText")
+  EScanSeg{}       -> Left (CustomQueryError "Text-producing scans are not supported in evalText")
+  EScanRst{}       -> Left (CustomQueryError "Text-producing scans are not supported in evalText")
 
 evalOptDouble :: Expr s (Maybe Double) -> BatchFrame -> Either QueryError (VP.Vector Double, Mask)
 evalOptDouble (EColOptDouble name) bf = readColOptDouble name bf
+evalOptDouble _ _ = Left (CustomQueryError "Unsupported Maybe Double expression")
 
 evalOptInt64 :: Expr s (Maybe Int64) -> BatchFrame -> Either QueryError (VP.Vector Int64, Mask)
 evalOptInt64 (EColOptInt64 name) bf = readColOptInt64 name bf
+evalOptInt64 _ _ = Left (CustomQueryError "Unsupported Maybe Int64 expression")
 
 evalOptText :: Expr s (Maybe T.Text) -> BatchFrame -> Either QueryError (V.Vector (Maybe T.Text))
 evalOptText (EColOptText name) bf = readColOptText name bf
+evalOptText _ _ = Left (CustomQueryError "Unsupported Maybe Text expression")
+
+-- Single-batch fallback helpers for inline scan expressions
+
+runSingleBatchPrimScan
+  :: VP.Prim b
+  => ScanInputTag a -> Expr s a -> st -> (st -> a -> (st, b)) -> BatchFrame -> b
+  -> Either QueryError (st, VP.Vector b)
+runSingleBatchPrimScan tag src st step bf defVal = case tag of
+  SITDouble -> do v <- evalDouble src bf; Right (runPrimOnPrim (bfActive bf) v st step defVal)
+  SITInt64  -> do v <- evalInt64  src bf; Right (runPrimOnPrim (bfActive bf) v st step defVal)
+  SITText   -> do v <- evalText   src bf; Right (runPrimOnBoxed (bfActive bf) v st step defVal)
+
+runSingleBatchSegPrimScan
+  :: VP.Prim b
+  => ScanInputTag a -> Mask -> Expr s a -> st -> (st -> (Bool, a) -> (st, b)) -> BatchFrame -> b
+  -> Either QueryError (st, VP.Vector b)
+runSingleBatchSegPrimScan tag bMask src st step bf defVal = case tag of
+  SITDouble -> do v <- evalDouble src bf; Right (runSegPrimOnPrim (bfActive bf) bMask v st step defVal)
+  SITInt64  -> do v <- evalInt64  src bf; Right (runSegPrimOnPrim (bfActive bf) bMask v st step defVal)
+  SITText   -> do v <- evalText   src bf; Right (runSegPrimOnBoxed (bfActive bf) bMask v st step defVal)
+
+runSingleBatchBoolScan
+  :: ScanInputTag a -> Expr s a -> st -> (st -> a -> (st, Bool)) -> BatchFrame
+  -> Either QueryError (st, Mask)
+runSingleBatchBoolScan tag src st step bf = case tag of
+  SITDouble -> do v <- evalDouble src bf; Right (runBoolOnPrim (bfActive bf) v st step)
+  SITInt64  -> do v <- evalInt64  src bf; Right (runBoolOnPrim (bfActive bf) v st step)
+  SITText   -> do v <- evalText   src bf; Right (runBoolOnBoxed (bfActive bf) v st step)
+
+runSingleBatchSegBoolScan
+  :: ScanInputTag a -> Mask -> Expr s a -> st -> (st -> (Bool, a) -> (st, Bool)) -> BatchFrame
+  -> Either QueryError (st, Mask)
+runSingleBatchSegBoolScan tag bMask src st step bf = case tag of
+  SITDouble -> do v <- evalDouble src bf; Right (runSegBoolOnPrim (bfActive bf) bMask v st step)
+  SITInt64  -> do v <- evalInt64  src bf; Right (runSegBoolOnPrim (bfActive bf) bMask v st step)
+  SITText   -> do v <- evalText   src bf; Right (runSegBoolOnBoxed (bfActive bf) bMask v st step)
+
+runPrimOnPrim :: (VP.Prim a, VP.Prim b) => Mask -> VP.Vector a -> st -> (st -> a -> (st, b)) -> b -> (st, VP.Vector b)
+runPrimOnPrim (Mask n ws) v st0 step defVal = runST $ do
+  mv <- VPM.replicate n defVal
+  let !nw = VP.length ws
+      goW !wIdx !st
+        | wIdx >= nw = (st,) <$> VP.unsafeFreeze mv
+        | otherwise  =
+            let !base = wIdx `shiftL` 6; !w0 = VP.unsafeIndex ws wIdx
+                goB !w !s
+                  | w == 0    = goW (wIdx + 1) s
+                  | otherwise = do
+                      let !bit = countTrailingZeros w; !idx = base + bit
+                          (!s', !y) = step s (VP.unsafeIndex v idx)
+                      VPM.unsafeWrite mv idx y
+                      goB (w .&. (w - 1)) s'
+            in goB w0 st
+  goW 0 st0
+
+runPrimOnBoxed :: VP.Prim b => Mask -> V.Vector a -> st -> (st -> a -> (st, b)) -> b -> (st, VP.Vector b)
+runPrimOnBoxed (Mask n ws) v st0 step defVal = runST $ do
+  mv <- VPM.replicate n defVal
+  let !nw = VP.length ws
+      goW !wIdx !st
+        | wIdx >= nw = (st,) <$> VP.unsafeFreeze mv
+        | otherwise  =
+            let !base = wIdx `shiftL` 6; !w0 = VP.unsafeIndex ws wIdx
+                goB !w !s
+                  | w == 0    = goW (wIdx + 1) s
+                  | otherwise = do
+                      let !bit = countTrailingZeros w; !idx = base + bit
+                          (!s', !y) = step s (V.unsafeIndex v idx)
+                      VPM.unsafeWrite mv idx y
+                      goB (w .&. (w - 1)) s'
+            in goB w0 st
+  goW 0 st0
+
+runSegPrimOnPrim :: (VP.Prim a, VP.Prim b) => Mask -> Mask -> VP.Vector a -> st -> (st -> (Bool, a) -> (st, b)) -> b -> (st, VP.Vector b)
+runSegPrimOnPrim (Mask n ws) bMask v st0 step defVal = runST $ do
+  mv <- VPM.replicate n defVal
+  let !nw = VP.length ws
+      goW !wIdx !st
+        | wIdx >= nw = (st,) <$> VP.unsafeFreeze mv
+        | otherwise  =
+            let !base = wIdx `shiftL` 6; !w0 = VP.unsafeIndex ws wIdx
+                goB !w !s
+                  | w == 0    = goW (wIdx + 1) s
+                  | otherwise = do
+                      let !bit = countTrailingZeros w; !idx = base + bit
+                          (!s', !y) = step s (maskTest bMask idx, VP.unsafeIndex v idx)
+                      VPM.unsafeWrite mv idx y
+                      goB (w .&. (w - 1)) s'
+            in goB w0 st
+  goW 0 st0
+
+runSegPrimOnBoxed :: VP.Prim b => Mask -> Mask -> V.Vector a -> st -> (st -> (Bool, a) -> (st, b)) -> b -> (st, VP.Vector b)
+runSegPrimOnBoxed (Mask n ws) bMask v st0 step defVal = runST $ do
+  mv <- VPM.replicate n defVal
+  let !nw = VP.length ws
+      goW !wIdx !st
+        | wIdx >= nw = (st,) <$> VP.unsafeFreeze mv
+        | otherwise  =
+            let !base = wIdx `shiftL` 6; !w0 = VP.unsafeIndex ws wIdx
+                goB !w !s
+                  | w == 0    = goW (wIdx + 1) s
+                  | otherwise = do
+                      let !bit = countTrailingZeros w; !idx = base + bit
+                          (!s', !y) = step s (maskTest bMask idx, V.unsafeIndex v idx)
+                      VPM.unsafeWrite mv idx y
+                      goB (w .&. (w - 1)) s'
+            in goB w0 st
+  goW 0 st0
+
+runBoolOnPrim :: VP.Prim a => Mask -> VP.Vector a -> st -> (st -> a -> (st, Bool)) -> (st, Mask)
+runBoolOnPrim (Mask n ws) v st0 step = runST $ do
+  let !nw = VP.length ws
+  mw <- VPM.replicate nw (0 :: Word64)
+  let goW !wIdx !st
+        | wIdx >= nw = (st,) . Mask n <$> VP.unsafeFreeze mw
+        | otherwise  =
+            let !base = wIdx `shiftL` 6; !w0 = VP.unsafeIndex ws wIdx
+                goB !w !s !acc
+                  | w == 0 = VPM.unsafeWrite mw wIdx acc >> goW (wIdx + 1) s
+                  | otherwise =
+                      let !bit = countTrailingZeros w; !idx = base + bit
+                          (!s', !b) = step s (VP.unsafeIndex v idx)
+                          !acc' = if b then acc .|. (1 `shiftL` bit) else acc
+                      in goB (w .&. (w - 1)) s' acc'
+            in goB w0 st 0
+  goW 0 st0
+
+runBoolOnBoxed :: Mask -> V.Vector a -> st -> (st -> a -> (st, Bool)) -> (st, Mask)
+runBoolOnBoxed (Mask n ws) v st0 step = runST $ do
+  let !nw = VP.length ws
+  mw <- VPM.replicate nw (0 :: Word64)
+  let goW !wIdx !st
+        | wIdx >= nw = (st,) . Mask n <$> VP.unsafeFreeze mw
+        | otherwise  =
+            let !base = wIdx `shiftL` 6; !w0 = VP.unsafeIndex ws wIdx
+                goB !w !s !acc
+                  | w == 0 = VPM.unsafeWrite mw wIdx acc >> goW (wIdx + 1) s
+                  | otherwise =
+                      let !bit = countTrailingZeros w; !idx = base + bit
+                          (!s', !b) = step s (V.unsafeIndex v idx)
+                          !acc' = if b then acc .|. (1 `shiftL` bit) else acc
+                      in goB (w .&. (w - 1)) s' acc'
+            in goB w0 st 0
+  goW 0 st0
+
+runSegBoolOnPrim :: VP.Prim a => Mask -> Mask -> VP.Vector a -> st -> (st -> (Bool, a) -> (st, Bool)) -> (st, Mask)
+runSegBoolOnPrim (Mask n ws) bMask v st0 step = runST $ do
+  let !nw = VP.length ws
+  mw <- VPM.replicate nw (0 :: Word64)
+  let goW !wIdx !st
+        | wIdx >= nw = (st,) . Mask n <$> VP.unsafeFreeze mw
+        | otherwise  =
+            let !base = wIdx `shiftL` 6; !w0 = VP.unsafeIndex ws wIdx
+                goB !w !s !acc
+                  | w == 0 = VPM.unsafeWrite mw wIdx acc >> goW (wIdx + 1) s
+                  | otherwise =
+                      let !bit = countTrailingZeros w; !idx = base + bit
+                          (!s', !b) = step s (maskTest bMask idx, VP.unsafeIndex v idx)
+                          !acc' = if b then acc .|. (1 `shiftL` bit) else acc
+                      in goB (w .&. (w - 1)) s' acc'
+            in goB w0 st 0
+  goW 0 st0
+
+runSegBoolOnBoxed :: Mask -> Mask -> V.Vector a -> st -> (st -> (Bool, a) -> (st, Bool)) -> (st, Mask)
+runSegBoolOnBoxed (Mask n ws) bMask v st0 step = runST $ do
+  let !nw = VP.length ws
+  mw <- VPM.replicate nw (0 :: Word64)
+  let goW !wIdx !st
+        | wIdx >= nw = (st,) . Mask n <$> VP.unsafeFreeze mw
+        | otherwise  =
+            let !base = wIdx `shiftL` 6; !w0 = VP.unsafeIndex ws wIdx
+                goB !w !s !acc
+                  | w == 0 = VPM.unsafeWrite mw wIdx acc >> goW (wIdx + 1) s
+                  | otherwise =
+                      let !bit = countTrailingZeros w; !idx = base + bit
+                          (!s', !b) = step s (maskTest bMask idx, V.unsafeIndex v idx)
+                          !acc' = if b then acc .|. (1 `shiftL` bit) else acc
+                      in goB (w .&. (w - 1)) s' acc'
+            in goB w0 st 0
+  goW 0 st0

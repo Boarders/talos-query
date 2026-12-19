@@ -1,24 +1,23 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE OverloadedLabels #-}
-{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeOperators #-}
 
 module Main (main) where
 
-import qualified Control.Category as Cat
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as LBS
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as M
-import Talos.Query.Prelude
 import qualified Data.Text as T
-import qualified Data.Vector as V
 import qualified Data.Vector.Primitive as VP
-import Hedgehog
+import Hedgehog hiding (diff)
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
+import System.IO (IOMode(..), withBinaryFile)
+import Talos.Query.Prelude
 import Test.Tasty
 import Test.Tasty.Hedgehog (testProperty)
 import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
@@ -28,6 +27,26 @@ type RowS =
    , "symbol"   ::: Text
    , "price"    ::: Double
    , "qty"      ::: Int64
+   ]
+
+type InstS =
+  '[ "symbol" ::: Text
+   , "sector" ::: Text
+   , "beta"   ::: Double
+   ]
+
+type FootnoteS =
+  '[ "author"     ::: Text
+   , "unreliable" ::: Bool
+   , "depth"      ::: Int64
+   ]
+
+type CorridorS =
+  '[ "hallway"     ::: Text
+   , "interior_ft" ::: Double
+   , "exterior_ft" ::: Double
+   , "temp_c"      ::: Double
+   , "footnote"    ::: Json FootnoteS
    ]
 
 --------------------------------------------------------------------------------
@@ -47,15 +66,15 @@ prop_maskBooleanLaws = property $ do
   -- Exact round-trip & count
   maskToList m1 === b1
   maskCount m1 === length (filter id b1)
-  -- Subobject Boolean algebra
-  maskToList (maskAnd m1 m2)    === zipWith (&&) b1 b2
-  maskToList (maskOr m1 m2)     === zipWith (||) b1 b2
-  maskToList (maskXor m1 m2)    === zipWith (/=) b1 b2
-  maskToList (maskAndNot m1 m2) === zipWith (\x y -> x && not y) b1 b2
-  maskToList (maskNot m1)       === map not b1
+  -- Shared Boolean lattice class (Unicode ∧/∨/∖ + neg)
+  maskToList (m1 ∧ m2)   === zipWith (&&) b1 b2
+  maskToList (m1 ∨ m2)   === zipWith (||) b1 b2
+  maskToList (m1 .^ m2)  === zipWith (/=) b1 b2
+  maskToList (m1 ∖ m2)   === zipWith (\x y -> x && not y) b1 b2
+  maskToList (neg m1)    === map not b1
   -- De Morgan's law
-  maskNot (maskAnd m1 m2) === maskOr (maskNot m1) (maskNot m2)
-  maskNot (maskOr m1 m2)  === maskAnd (maskNot m1) (maskNot m2)
+  neg (m1 ∧ m2) === (neg m1 ∨ neg m2)
+  neg (m1 ∨ m2) === (neg m1 ∧ neg m2)
   -- APL where (⍸)
   VP.toList (maskWhere m1) === [i | (i, True) <- zip [0..] b1]
 
@@ -79,7 +98,7 @@ prop_maskCompressAndReductions = property $ do
   assert (diffDot <= 1e-8 * max 1.0 (abs expectedDot))
 
 --------------------------------------------------------------------------------
--- 2. Unified CSV == Parallel CSV == NDJSON == Reference Oracle
+-- 2. Unified CSV == Parallel CSV == NDJSON == Reference Oracle (v2 DSL)
 --------------------------------------------------------------------------------
 
 mkPairInputs :: [(Text, Text, Double, Int64)] -> (BS.ByteString, BS.ByteString)
@@ -108,10 +127,10 @@ prop_csvNdjsonAndOracleAgree = property $ do
     q <- Gen.int64 (Range.linear 100 10000)
     pure (e, s, p, q)
   let (csvBS, ndjBS) = mkPairInputs rows
-      q = query @RowS $ \r ->
-        where_ (r.exchange `oneOf` ["IEX", "NYSE"] .& r.qty .>= 3000)
-        ≫ ( (count &&& sumInt64Of r.qty &&& rate (r.price .> 200.0))
-            &&& by r.symbol (gCount `gPair` gSumInt64 r.qty)
+      q = from @RowS
+        ≫ keep (#exchange `oneOf` ["IEX", "NYSE"] ∧ #qty .>= 3000)
+        ≫ ( (count &&& sumInt64Of #qty &&& rate (#price .> 200.0))
+            &&& by #symbol (count &&& sumInt64Of #qty)
           )
       filteredRef = [(e, s, p, q') | (e, s, p, q') <- rows, e `elem` ["IEX", "NYSE"], q' >= 3000]
       refCnt = length filteredRef
@@ -120,12 +139,13 @@ prop_csvNdjsonAndOracleAgree = property $ do
       refGrp = M.fromListWith (\(c1, q1) (c2, q2) -> (c1 + c2, q1 + q2))
                  [(s, (1, q')) | (_, s, _, q') <- filteredRef]
       expected = ((refCnt, (refQty, refRate)), refGrp)
-  runCsv q csvBS === Right expected
-  runNdjson q ndjBS === Right expected
+  rCsv <- evalIO (run (csvBytes csvBS) q)
+  rNdj <- evalIO (run (ndjsonBytes ndjBS) q)
+  rCsv === Right expected
+  rNdj === Right expected
 
 prop_parallelMatchesSequential :: Property
 prop_parallelMatchesSequential = withTests 10 $ property $ do
-  -- Build > 300 KB CSV so runCsvParallel actually exercises multi-core chunking
   let mkRow i =
         let e = ["IEX", "NASDAQ", "NYSE", "BATS"] !! (i `mod` 4)
             s = ["AAPL", "NVDA", "MSFT", "GOOG"] !! ((i * 3) `mod` 4)
@@ -133,78 +153,134 @@ prop_parallelMatchesSequential = withTests 10 $ property $ do
             qty = fromIntegral (100 + (i * 97) `mod` 9900) :: Int64
         in (e, s, p, qty)
       (csvBS, _) = mkPairInputs (map mkRow [0 .. 14999])
-      q = query @RowS $ \r ->
-        where_ (r.exchange .== "IEX" .& r.qty .>= 5000)
-        ≫ ( (count &&& sumInt64Of r.qty &&& meanOf r.price)
-            &&& by r.symbol (gCount `gPair` gSumInt64 r.qty)
+      q = from @RowS
+        ≫ keep (#exchange .== "IEX" ∧ #qty .>= 5000)
+        ≫ ( (count &&& sumInt64Of #qty &&& mean #price)
+            &&& by #symbol (count &&& sumInt64Of #qty)
           )
-  seqRes <- pure (runCsv q csvBS)
-  parRes <- evalIO (runCsvParallel q csvBS)
+  seqRes <- evalIO (run (csvBytes csvBS) q)
+  parRes <- evalIO (run (csvPar   csvBS) q)
   parRes === seqRes
 
 --------------------------------------------------------------------------------
--- 3. Scans, Setters, Joins, Taking/Dropping Unit Tests
+-- 3. v2 DSL Feature Tests (Scans, Split, Masked Setters, Joins, Zoom, SinkM)
 --------------------------------------------------------------------------------
 
 unitTests :: TestTree
-unitTests = testGroup "Unit Tests (Scans, Setters, Joins, Windowing)"
-  [ testCase "StatefulScan Category composition (diff >>> runningSum) recovers offset series" $ do
+unitTests = testGroup "Unit Tests (v2 DSL: Scans, Split, Masked Setters, Joins, Zoom, SinkM)"
+  [ testCase "Fused Mealy scan (⨟) & segmented scan across boundaries" $ do
       let xs = [10.0, 15.0, 12.0, 20.0, 25.0] :: [Double]
-          -- diff produces [0, 5, -3, 8, 5], runningSum produces [0, 5, 2, 10, 15] == x - x0
-          out = runScanList (diffScan Cat.>>> runningSum) xs
-      assertEqual "diff >>> runningSum" [0.0, 5.0, 2.0, 10.0, 15.0] out
+          out = runScanList (diff >>> runSum) xs
+      assertEqual "diff >>> runSum" [0.0, 5.0, 2.0, 10.0, 15.0] out
+
+      let csvBS = "exchange,symbol,price,qty\nIEX,AAPL,10,1\nIEX,AAPL,14,1\nIEX,NVDA,100,1\nIEX,NVDA,120,1\n"
+          q = from @RowS
+            ≫ #newSym ≔ #symbol ⨟ changed
+            ≫ #dPx    ≔ #price  ⨟ diff ⨟ rollingMean 2
+            ≫ #segSum ≔ #price  ⨟ segmented #newSym runSum
+            ≫ (vectorDouble #segSum &&& vectorDouble #dPx)
+      case runCsv q csvBS of
+        Left e -> assertBool (show e) False
+        Right (segV, _) ->
+          assertEqual "segmented runSum resets at NVDA" [10.0, 24.0, 100.0, 220.0] (VP.toList segV)
 
   , testCase "taking & dropping short-circuit accurately across batch boundaries" $ do
       let rows = [(if even i then "IEX" else "NYSE", "AAPL", fromIntegral i, 100) | i <- [0 :: Int .. 5000]]
           (csvBS, _) = mkPairInputs rows
-          q = query @RowS $ \r ->
-            where_ (r.exchange .== "IEX")
+          q = from @RowS
+            ≫ keep (#exchange .== "IEX")
             ≫ dropping 10
             ≫ taking 5
-            ≫ vectorDouble r.price
+            ≫ vectorDouble #price
       case runCsv q csvBS of
         Left e  -> assertBool (show e) False
         Right v -> assertEqual "dropped 10, took 5" [20.0, 22.0, 24.0, 26.0, 28.0] (VP.toList v)
 
-  , testCase "Optic setters (overDouble, setText, dropCol) + emitEditedCsv round-trip" $ do
+  , testCase "Unified split & ↓ inside `by` (fast dense GroupAgg path!)" $ do
+      let csvBS = "exchange,symbol,price,qty\nIEX,AAPL,100,10\nIEX,AAPL,200,50\nNYSE,AAPL,300,20\nIEX,NVDA,400,5\n"
+          q = from @RowS
+            ≫ mask #iex (#exchange .== "IEX")
+            ≫ mask #big (#qty .>= 20)
+            ≫ by #symbol (split (#iex ∧ #big) (count &&& sumOf #price))
+      assertEqual "split inside by"
+        (Right (M.fromList [("AAPL", ((1, 200.0), (2, 400.0))), ("NVDA", ((0, 0.0), (1, 400.0)))]))
+        (runCsv q csvBS)
+
+  , testCase "Conditional masked optic setters (#iex ↓ (#price %~ ...)) + omit + emitCsvAll" $ do
       let csvBS = "exchange,symbol,price,qty\nIEX,AAPL,100.0,10\nNYSE,NVDA,200.0,20\n"
-          q = query @RowS $ \r ->
-            where_ (r.exchange .== "IEX")
-            ≫ overDouble "price" (* 1.5)
-            ≫ setText "exchange" "LIT"
-            ≫ dropCol "qty"
-            ≫ emitEditedCsv
+          q = from @RowS
+            ≫ mask #iex (#exchange .== "IEX")
+            ≫ amend
+                [ #iex ↓ (#price %~ (* 1.5))
+                , #iex ↓ (#exchange .~ "LIT")
+                ]
+            ≫ omit #qty
+            ≫ omit #iex
+            ≫ emitCsvAll
       case runCsv q csvBS of
         Left e    -> assertBool (show e) False
         Right out -> do
-          -- Re-query the emitted CSV!
-          let checkQ = queryUntyped $ \_ -> allRows ≫ (firstText #exchange &&& firstDouble #price)
-          assertEqual "re-read edited CSV" (Right (Just "LIT", Just 150.0)) (runCsv checkQ out)
+          let checkQ = fromAny ≫ (vectorText (text #exchange) &&& vectorDouble (double #price))
+          assertEqual "only IEX row modified, NYSE untouched"
+            (Right (["LIT", "NYSE"], [150.0, 200.0]))
+            ((\(ex, px) -> (foldr (:) [] ex, VP.toList px)) <$> runCsv checkQ out)
 
-  , testCase "Hash-lookup innerJoin, leftJoin & semiJoin match expected semantics" $ do
+  , testCase "Schema-typed joins (indexCsv, ⋈, ⟕, enrichWith) & hash-set (∈)" $ do
       let trades = "exchange,symbol,price,qty\nIEX,AAPL,100,10\nIEX,UNKNOWN,50,5\nIEX,NVDA,200,20\n"
-          refCsv = "symbol,sector\nAAPL,Tech\nNVDA,Semis\n"
-      case buildRefTableCsv refCsv "symbol" [("sector", RefText)] of
-        Left e -> assertBool (show e) False
-        Right rt -> do
-          let qSemi  = query @RowS $ \_ -> semiJoin rt "symbol" ≫ count
-              qAnti  = query @RowS $ \_ -> antiJoin rt "symbol" ≫ count
-              qInner = query @RowS $ \_ ->
-                innerJoin rt "symbol" [("sector", "sector")]
-                ≫ by (colT "sector") gCount
-              qLeft  = query @RowS $ \_ ->
-                leftJoin rt "symbol" [("sector", "sector")]
-                ≫ (count &&& countWhere (isPresent (colOptT "sector")))
-          assertEqual "semiJoin"  (Right 2) (runCsv qSemi trades)
-          assertEqual "antiJoin"  (Right 1) (runCsv qAnti trades)
-          assertEqual "innerJoin" (Right (M.fromList [("Semis", 1), ("Tech", 1)])) (runCsv qInner trades)
-          assertEqual "leftJoin"  (Right (3, 2)) (runCsv qLeft trades)
+          refCsv = "symbol,sector,beta\nAAPL,Tech,1.2\nNVDA,Semis,1.75\n"
+      case (indexCsv @InstS #symbol refCsv, indexKeysCsv #symbol refCsv) of
+        (Right rt, Right ks) -> do
+          let qInSet = from @RowS ≫ (countWhere (#symbol ∈ ks) &&& countWhere (neg (#symbol ∈ ks)))
+              qInner = from @RowS ≫ #symbol ⋈ rt ≫ by #sector (count &&& mean #beta)
+              qPick  = from @RowS ≫ enrichWith #symbol rt (pickAs #sector #sec) ≫ countBy #sec
+              qLeft  = from @RowS ≫ #symbol ⟕ rt ≫ (count &&& countWhere (has #sector))
+          assertEqual "∈ KeySet" (Right (2, 1)) (runCsv qInSet trades)
+          assertEqual "⋈ inner join"
+            (Right (M.fromList [("Semis", (1, Just 1.75)), ("Tech", (1, Just 1.2))]))
+            (runCsv qInner trades)
+          assertEqual "enrichWith pickAs"
+            (Right (M.fromList [("Semis", 1), ("Tech", 1)]))
+            (runCsv qPick trades)
+          assertEqual "⟕ left join" (Right (3, 2)) (runCsv qLeft trades)
+        err -> assertBool ("Index failed: " ++ show err) False
+
+  , testCase "Nested JSON path stepping (.:) & `zoom` lens" $ do
+      let ndj = BS.intercalate "\n"
+            [ "{\"hallway\":\"Five\",\"interior_ft\":28.04,\"exterior_ft\":28.0,\"temp_c\":9.0,\"footnote\":{\"author\":\"Zampano\",\"unreliable\":false,\"depth\":2}}"
+            , "{\"hallway\":\"Stair\",\"interior_ft\":198.0,\"exterior_ft\":28.0,\"temp_c\":-6.0,\"footnote\":{\"author\":\"Truant\",\"unreliable\":true,\"depth\":4}}"
+            , "{\"hallway\":\"Hall\",\"interior_ft\":610.0,\"exterior_ft\":28.0,\"temp_c\":-11.0,\"footnote\":{\"author\":\"Zampano\",\"unreliable\":false,\"depth\":5}}"
+            ]
+          qStep = from @CorridorS
+            ≫ keep (#interior_ft .> #exterior_ft ∧ neg (#footnote .: #unreliable))
+            ≫ by (#footnote .: #author) count
+          qZoom = from @CorridorS
+            ≫ zoom #footnote (keep (#depth .>= 4) ≫ by #author count)
+      assertEqual "(.:) path step + col-vs-col" (Right (M.fromList [("Zampano", 2)])) (runNdjson qStep ndj)
+      assertEqual "zoom #footnote" (Right (M.fromList [("Truant", 1), ("Zampano", 1)])) (runNdjson qZoom ndj)
+
+  , testCase "Batch-effectful StageM/SinkM (`tapBatchM` + `writeCsvHandle` + `runM`)" $ do
+      let csvBS = "exchange,symbol,price,qty\nIEX,AAPL,100,10\nNYSE,NVDA,200,20\nIEX,MSFT,300,30\n"
+      ref <- newIORef (0 :: Int)
+      let tmpPath = "/tmp/talos_query_v2_test_out.csv"
+      nWritten <- withBinaryFile tmpPath WriteMode $ \h -> do
+        let qm :: QueryM IO RowS Int
+            qm = from @RowS
+              ≫ keep (#exchange .== "IEX")
+              ≫ tapBatchM (\bf -> modifyIORef' ref (+ maskCount (bfActive bf)))
+              ≫ writeCsvHandle h [#symbol `as` "sym", #price]
+        runM (csvBytes csvBS) qm
+      tapped <- readIORef ref
+      assertEqual "written rows" (Right 2) nWritten
+      assertEqual "tapped rows" 2 tapped
+      outBytes <- BS.readFile tmpPath
+      let checkQ = fromAny ≫ (count &&& sumOf (double #price))
+      assertEqual "re-read streamed file" (Right (2, 400.0)) (runCsv checkQ outBytes)
   ]
 
 main :: IO ()
-main = defaultMain $ testGroup "talos-query test suite"
+main = defaultMain $ testGroup "talos-query v2 test suite"
   [ testGroup "Hedgehog Bitmask & Cross-Format Properties"
-      [ testProperty "Bitmask Boolean algebra & APL where (⍸) laws" prop_maskBooleanLaws
+      [ testProperty "Bitmask Boolean lattice (∧/∨/∖/neg) & APL where (⍸) laws" prop_maskBooleanLaws
       , testProperty "Bitmask compress (/) & masked sum/dot reductions match oracle" prop_maskCompressAndReductions
       , testProperty "Unified CSV == NDJSON == Haskell reference oracle" prop_csvNdjsonAndOracleAgree
       , testProperty "Multi-core parallel CSV matches sequential exactly" prop_parallelMatchesSequential

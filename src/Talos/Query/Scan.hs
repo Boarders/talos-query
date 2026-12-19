@@ -2,18 +2,48 @@
 {-# LANGUAGE ExistentialQuantification #-}
 
 -- | Stateful streaming scans (Mealy machines) that compose diagrammatically
--- via 'Control.Category.Category' (@>>>@) and preserve state seamlessly across
--- 4,096-row vectorized batch boundaries.
+-- and preserve state seamlessly across 4,096-row vectorized batch boundaries.
 --
 -- Modeled on APL's scan (@\\@) and category-theoretic Mealy machines:
 -- @st -> a -> (st, b)@.
+--
+-- == Example: Composed Corridor Temperature Trend (House of Leaves)
+--
+-- @
+-- -- Step-to-step temperature drop smoothed over a 3-reading window:
+-- tempTrend :: StatefulScan Double Double
+-- tempTrend = diff ⨟ rollingMean 3
+--
+-- -- Used inside a query:
+-- from \@CorridorLog
+--   ≫ #newHall   ≔ #hallway ⨟ changed
+--   ≫ #dTemp     ≔ #temp_c  ⨟ diff ⨟ rollingMean 3
+--   ≫ #cumDepth  ≔ #step_ft ⨟ segmented #newHall runSum
+-- @
 module Talos.Query.Scan
   ( -- * Core Mealy-machine streaming scan
     StatefulScan(..)
+  , ResettableScan(..)
+  , (>>>)
   , mapScan
   , lmapScan
   , runScanList
-    -- * Built-in APL-flavored streaming scans
+    -- * Concise v2 scan names (plus legacy aliases)
+  , runSum
+  , runProd
+  , runMax
+  , runMin
+  , runCount
+  , runMean
+  , lag
+  , diff
+  , pctChange
+  , rollingSum
+  , rollingMean
+  , ewma
+  , changed
+  , segmentedScan
+    -- * Legacy aliases
   , runningSum
   , runningProd
   , runningMax
@@ -31,16 +61,18 @@ module Talos.Query.Scan
   , changeMaskScan
   ) where
 
-import Control.Category (Category(..))
+import Control.Category (Category(..), (>>>))
 import Data.Int (Int64)
 import qualified Data.Sequence as Seq
 import Prelude hiding (id, (.))
 
 -- | A pure strict Mealy machine transforming a stream of @a@ into a stream of @b@.
---
--- Forms a 'Category' (diagrammatic composition @s1 >>> s2@), 'Functor', and
--- 'Applicative' (parallel fan-out on the same input stream).
+-- Forms a 'Category', 'Functor', and 'Applicative'.
 data StatefulScan a b = forall st. StatefulScan !st !(st -> a -> (st, b))
+
+-- | A Mealy machine whose state can be reset to its initial value whenever a
+-- boundary bitmask fires (powers APL @segmented #newHall runSum@!).
+data ResettableScan a b = forall st. ResettableScan !st !(st -> a -> (st, b))
 
 instance Functor (StatefulScan a) where
   {-# INLINE fmap #-}
@@ -69,18 +101,15 @@ instance Category StatefulScan where
           (!st2', !c) = step2 st2 b
       in ((st1', st2'), c)
 
--- | Post-map the output of a scan.
 {-# INLINE mapScan #-}
 mapScan :: (b -> c) -> StatefulScan a b -> StatefulScan a c
 mapScan = fmap
 
--- | Pre-map the input of a scan (contravariant).
 {-# INLINE lmapScan #-}
 lmapScan :: (a' -> a) -> StatefulScan a b -> StatefulScan a' b
 lmapScan f (StatefulScan s0 step) =
   StatefulScan s0 (\st a' -> step st (f a'))
 
--- | Execute a 'StatefulScan' over a plain list (handy for testing / oracles).
 runScanList :: StatefulScan a b -> [a] -> [b]
 runScanList (StatefulScan s0 step) = go s0
   where
@@ -89,73 +118,81 @@ runScanList (StatefulScan s0 step) = go s0
       let (!st', !y) = step st x
       in y : go st' xs
 
+-- | Lift a 'ResettableScan' to reset whenever the accompanying boundary 'Bool' is 'True'.
+{-# INLINE segmentedScan #-}
+segmentedScan :: StatefulScan a b -> StatefulScan (Bool, a) b
+segmentedScan (StatefulScan s0 step) =
+  StatefulScan s0 $ \st (!isBoundary, !x) ->
+    let !base = if isBoundary then s0 else st
+    in step base x
+
 --------------------------------------------------------------------------------
 -- Built-in APL-flavored streaming scans
 --------------------------------------------------------------------------------
 
 -- | APL @+\@: running sum.
-{-# INLINE runningSum #-}
-runningSum :: Num a => StatefulScan a a
-runningSum = StatefulScan 0 $ \ !acc x ->
+{-# INLINE runSum #-}
+runSum :: Num a => StatefulScan a a
+runSum = StatefulScan 0 $ \ !acc x ->
   let !acc' = acc + x in (acc', acc')
 
 -- | APL @×\@: running product.
-{-# INLINE runningProd #-}
-runningProd :: Num a => StatefulScan a a
-runningProd = StatefulScan 1 $ \ !acc x ->
+{-# INLINE runProd #-}
+runProd :: Num a => StatefulScan a a
+runProd = StatefulScan 1 $ \ !acc x ->
   let !acc' = acc * x in (acc', acc')
 
 -- | APL @⌈\@: running maximum.
-{-# INLINE runningMax #-}
-runningMax :: Ord a => StatefulScan a a
-runningMax = StatefulScan Nothing $ \st x ->
+{-# INLINE runMax #-}
+runMax :: Ord a => StatefulScan a a
+runMax = StatefulScan Nothing $ \st x ->
   case st of
     Nothing -> (Just x, x)
     Just m  -> let !m' = max m x in (Just m', m')
 
 -- | APL @⌊\@: running minimum.
-{-# INLINE runningMin #-}
-runningMin :: Ord a => StatefulScan a a
-runningMin = StatefulScan Nothing $ \st x ->
+{-# INLINE runMin #-}
+runMin :: Ord a => StatefulScan a a
+runMin = StatefulScan Nothing $ \st x ->
   case st of
     Nothing -> (Just x, x)
     Just m  -> let !m' = min m x in (Just m', m')
 
--- | 1-based running row counter (0, 1, 2, ... -> 1, 2, 3, ...).
-{-# INLINE runningCount #-}
-runningCount :: StatefulScan a Int64
-runningCount = StatefulScan (0 :: Int64) $ \ !n _ ->
+-- | 1-based running counter.
+{-# INLINE runCount #-}
+runCount :: StatefulScan a Int64
+runCount = StatefulScan (0 :: Int64) $ \ !n _ ->
   let !n' = n + 1 in (n', n')
 
 -- | Online running mean.
-{-# INLINE runningMean #-}
-runningMean :: StatefulScan Double Double
-runningMean = StatefulScan (0 :: Int, 0.0 :: Double) $ \(!n, !mu) x ->
+{-# INLINE runMean #-}
+runMean :: StatefulScan Double Double
+runMean = StatefulScan (0 :: Int, 0.0 :: Double) $ \(!n, !mu) x ->
   let !n'  = n + 1
       !mu' = mu + (x - mu) / fromIntegral n'
   in ((n', mu'), mu')
 
--- | Lag by @k@ elements, emitting @fill@ for the first @k@ elements.
-lagScan :: a -> Int -> StatefulScan a a
-lagScan fill k
+-- | Lag by @k@ elements, emitting @fill@ for the leading @k@ rows.
+lag :: a -> Int -> StatefulScan a a
+lag fill k
   | k <= 0    = id
   | otherwise = StatefulScan (Seq.replicate k fill) $ \buf x ->
       case Seq.viewl buf of
         Seq.EmptyL   -> (Seq.empty, fill)
         old Seq.:< t -> (t Seq.|> x, old)
 
--- | First difference: @x - prev@ (emitting @0@ for the first element).
-{-# INLINE diffScan #-}
-diffScan :: Num a => StatefulScan a a
-diffScan = StatefulScan Nothing $ \st x ->
+-- | First difference: @x - prev@ (emitting @0@ on the first element).
+{-# INLINE diff #-}
+diff :: Num a => StatefulScan a a
+diff = StatefulScan Nothing $ \st x ->
   case st of
     Nothing   -> (Just x, 0)
     Just prev -> (Just x, x - prev)
 
--- | Percentage change: @(x - prev) / prev@ (emitting @0.0@ when no prev or @prev == 0@).
-{-# INLINE pctChangeScan #-}
-pctChangeScan :: StatefulScan Double Double
-pctChangeScan = StatefulScan Nothing $ \st x ->
+-- | Percentage change: @(x - prev) / prev@.
+{-# INLINE pctChange #-}
+pctChange :: StatefulScan Double Double
+pctChange = StatefulScan Nothing $ \st x ->
   case st of
     Nothing   -> (Just x, 0.0)
     Just prev ->
@@ -163,8 +200,8 @@ pctChangeScan = StatefulScan Nothing $ \st x ->
       in (Just x, r)
 
 -- | O(1)-per-element sliding-window sum of width @w@.
-rollingSumScan :: Int -> StatefulScan Double Double
-rollingSumScan w
+rollingSum :: Int -> StatefulScan Double Double
+rollingSum w
   | w <= 1    = id
   | otherwise = StatefulScan (Seq.empty :: Seq.Seq Double, 0.0 :: Double) $ \(!buf, !s) x ->
       if Seq.length buf < w
@@ -174,8 +211,8 @@ rollingSumScan w
           old Seq.:< t -> let !s' = s + x - old in ((t Seq.|> x, s'), s')
 
 -- | O(1)-per-element sliding-window moving average of width @w@.
-rollingMeanScan :: Int -> StatefulScan Double Double
-rollingMeanScan w
+rollingMean :: Int -> StatefulScan Double Double
+rollingMean w
   | w <= 1    = id
   | otherwise = StatefulScan (Seq.empty :: Seq.Seq Double, 0.0 :: Double) $ \(!buf, !s) x ->
       if Seq.length buf < w
@@ -190,9 +227,9 @@ rollingMeanScan w
             in ((t Seq.|> x, s'), s' / fromIntegral w)
 
 -- | Exponentially Weighted Moving Average with smoothing factor @alpha@.
-{-# INLINE ewmaScan #-}
-ewmaScan :: Double -> StatefulScan Double Double
-ewmaScan !alpha =
+{-# INLINE ewma #-}
+ewma :: Double -> StatefulScan Double Double
+ewma !alpha =
   let !oneMinus = 1.0 - alpha
   in StatefulScan Nothing $ \st x ->
        case st of
@@ -201,8 +238,30 @@ ewmaScan !alpha =
            let !cur' = alpha * x + oneMinus * cur
            in (Just cur', cur')
 
--- | Segmented running sum: resets to @0@ whenever the partition key @k@ changes
--- (classic APL/BQN partition-scan without sorting!).
+-- | Emits 'True' on the first row and whenever the value changes from the
+-- previous row — producing an APL boundary bitmask (@#hallway ⨟ changed@)!
+{-# INLINE changed #-}
+changed :: Eq a => StatefulScan a Bool
+changed = StatefulScan Nothing $ \mPrev !k ->
+  case mPrev of
+    Just prev | prev == k -> (Just k, False)
+    _                     -> (Just k, True)
+
+-- Backwards-compatible aliases
+runningSum :: Num a => StatefulScan a a; runningSum = runSum
+runningProd :: Num a => StatefulScan a a; runningProd = runProd
+runningMax :: Ord a => StatefulScan a a; runningMax = runMax
+runningMin :: Ord a => StatefulScan a a; runningMin = runMin
+runningCount :: StatefulScan a Int64; runningCount = runCount
+runningMean :: StatefulScan Double Double; runningMean = runMean
+lagScan :: a -> Int -> StatefulScan a a; lagScan = lag
+diffScan :: Num a => StatefulScan a a; diffScan = diff
+pctChangeScan :: StatefulScan Double Double; pctChangeScan = pctChange
+rollingSumScan :: Int -> StatefulScan Double Double; rollingSumScan = rollingSum
+rollingMeanScan :: Int -> StatefulScan Double Double; rollingMeanScan = rollingMean
+ewmaScan :: Double -> StatefulScan Double Double; ewmaScan = ewma
+changeMaskScan :: Eq k => StatefulScan k Bool; changeMaskScan = changed
+
 {-# INLINE segmentedSumScan #-}
 segmentedSumScan :: Eq k => StatefulScan (k, Double) Double
 segmentedSumScan = StatefulScan (Nothing, 0.0 :: Double) $ \(!mKey, !acc) (!k, !x) ->
@@ -212,7 +271,6 @@ segmentedSumScan = StatefulScan (Nothing, 0.0 :: Double) $ \(!mKey, !acc) (!k, !
       !acc' = base + x
   in ((Just k, acc'), acc')
 
--- | Segmented 1-based counter: resets to @1@ whenever the key @k@ changes.
 {-# INLINE segmentedCountScan #-}
 segmentedCountScan :: Eq k => StatefulScan k Int64
 segmentedCountScan = StatefulScan (Nothing, 0 :: Int64) $ \(!mKey, !acc) !k ->
@@ -220,12 +278,3 @@ segmentedCountScan = StatefulScan (Nothing, 0 :: Int64) $ \(!mKey, !acc) !k ->
         Just prevK | prevK == k -> acc + 1
         _                       -> 1
   in ((Just k, acc'), acc')
-
--- | Emits 'True' on the first element and whenever the key changes from the
--- previous element (produces segment boundary indicators!).
-{-# INLINE changeMaskScan #-}
-changeMaskScan :: Eq k => StatefulScan k Bool
-changeMaskScan = StatefulScan Nothing $ \mPrev !k ->
-  case mPrev of
-    Just prev | prev == k -> (Just k, False)
-    _                     -> (Just k, True)

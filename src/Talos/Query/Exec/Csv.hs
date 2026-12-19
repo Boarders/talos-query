@@ -15,12 +15,16 @@ module Talos.Query.Exec.Csv
   , runCsvWithOptions
   , runCsvFile
   , runCsvFileWithOptions
+  , runCsvFileM
+  , runCsvFileWithOptionsM
   , runCsvParallel
+  , runCsvPar
   , runCsvParallelWithOptions
   ) where
 
 import Control.Concurrent (forkOn, getNumCapabilities, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (evaluate)
+import Control.Monad.IO.Class (MonadIO, liftIO)
 import qualified Data.ByteString as BS
 import qualified Data.Talos.Csv.Error as CsvE
 import qualified Data.Talos.Csv.Internal.Buffer as CBuf
@@ -28,14 +32,16 @@ import qualified Data.Talos.Csv.Internal.Scan as CScan
 import qualified Data.Talos.Csv.OnDemand as COD
 import qualified Data.Talos.Csv.Options as COpts
 import Talos.Query.Batch
-  ( BatchFrame(..), BatchSource(..), csvToBatches, defaultBatchSize )
+  ( BatchFrame(..), BatchSource(..), csvToBatches, defaultBatchSize, mkBatchFrame )
 import Talos.Query.Error (QueryError(..))
-import Talos.Query.Mask (maskNone, maskTrue)
-import Talos.Query.Pipeline (Query(..), Sink(..), Stage(..), runBatches)
-import qualified Data.HashMap.Strict as HM
+import Talos.Query.Mask (maskNone)
+import Talos.Query.Pipeline
+  ( Query(..), QueryM(..), Sink(..), SinkM(..), Stage(..), StageM(..)
+  , runBatches
+  )
 import qualified Data.Vector.Primitive as VP
 import GHC.Exts (Int(..), indexWord32Array#, word2Int#, word32ToWord#, (-#))
-import System.IO (IOMode(..), withBinaryFile)
+import System.IO (IOMode(..), hClose, openBinaryFile, withBinaryFile)
 
 -- | Execute a 'Query' over an in-memory CSV 'BS.ByteString' in 4,096-row
 -- vectorized bitmask batches.
@@ -56,7 +62,7 @@ runCsvFile = runCsvFileWithOptions COpts.defaultCsvOptions
 
 -- | Bounded-memory file streaming with explicit 'COpts.CsvOptions'.
 runCsvFileWithOptions :: COpts.CsvOptions -> Query s r -> FilePath -> IO (Either QueryError r)
-runCsvFileWithOptions opts (Query (Stage _ st0 stepStage) (Sink acc0 stepSink _ doneSink)) path =
+runCsvFileWithOptions opts (Query (Stage _ st0 stepStage) (Sink acc0 stepSink _ doneSink _)) path =
   withBinaryFile path ReadMode $ \h -> do
     ws <- CScan.newScanWorkspace (1024 * 1024)
     go h ws True BS.empty Nothing st0 acc0
@@ -121,7 +127,7 @@ sliceBatches opts pb idx hm allRows = go 0
           let !len = min defaultBatchSize (total - off)
               !sl  = VP.slice off len allRows
               !src = CsvBatchSource opts pb idx hm sl
-          in BatchFrame len (maskTrue len) src HM.empty HM.empty : go (off + len)
+          in mkBatchFrame len src : go (off + len)
 
 feedChunkBatches
   :: (st -> BatchFrame -> Either QueryError (st, BatchFrame, Bool))
@@ -140,25 +146,112 @@ feedChunkBatches stepStage stepSink = go
                  else stepSink acc bf'
       if cont then go st' acc' rest else Right (st', acc', False)
 
+-- | Stream a monadic 'QueryM' over a CSV file in bounded memory (1 MiB IO
+-- chunks, 4,096-row vectorized batches, monadic effects at batch boundaries).
+runCsvFileM :: MonadIO m => QueryM m s r -> FilePath -> m (Either QueryError r)
+runCsvFileM = runCsvFileWithOptionsM COpts.defaultCsvOptions
+
+runCsvFileWithOptionsM
+  :: MonadIO m => COpts.CsvOptions -> QueryM m s r -> FilePath -> m (Either QueryError r)
+runCsvFileWithOptionsM opts (QueryM (StageM st0 stepStage) (SinkM acc0 stepSink doneSink)) path = do
+  h <- liftIO (openBinaryFile path ReadMode)
+  ws <- liftIO (CScan.newScanWorkspace (1024 * 1024))
+  res <- go h ws True BS.empty Nothing st0 acc0
+  liftIO (hClose h)
+  pure res
+  where
+    chunkBytes = 1024 * 1024
+    go h ws isFirst carry mHdr !st !acc = do
+      raw <- liftIO (BS.hGetSome h chunkBytes)
+      let !chunk0 = if isFirst && COpts.csvStripUtf8Bom opts then CBuf.stripBomBS raw else raw
+          !isEof  = BS.null raw
+      if isEof && BS.null carry
+        then case mHdr of
+          Nothing -> pure (Left (CsvSourceError CsvE.MissingHeader))
+          Just _  -> Right <$> doneSink acc
+        else do
+          pb <- liftIO $ if BS.null carry
+                  then pure (CBuf.fromByteStringRaw False chunk0)
+                  else CBuf.fromByteStringPair carry chunk0
+          eIdx <- liftIO (CScan.indexCsvBufferWith CScan.defaultBackend (CScan.scanConfigFromOptions isEof opts) ws pb)
+          case eIdx of
+            Left err -> pure (Left (CsvSourceError (CsvE.ScanFailure err)))
+            Right idx ->
+              let !nRows = CScan.ciRowCount idx
+              in if nRows == 0 && not isEof
+                   then go h ws False (CBuf.sliceToByteString pb 0 (CBuf.pbLen pb)) mHdr st acc
+                   else
+                     let (!eHdr, !startRow) = case mHdr of
+                           Just hm -> (Right hm, 0)
+                           Nothing -> case COD.findFirstDataRow opts pb idx 0 of
+                             Nothing -> (Left (CsvSourceError CsvE.MissingHeader), 0)
+                             Just hr -> case COD.parseHeaderRow opts pb idx hr of
+                               Left e   -> (Left (CsvSourceError e), 0)
+                               Right hm -> (Right hm, hr + 1)
+                     in case eHdr of
+                          Left err -> pure (Left err)
+                          Right hm -> do
+                            let !nextCarry =
+                                  if isEof || nRows == 0
+                                    then BS.empty
+                                    else
+                                      let !lastRowEnd = lastRowEndOffset idx
+                                      in CBuf.sliceToByteString pb (lastRowEnd + 1) (CBuf.pbLen pb)
+                                !rowIdxs = VP.generate (max 0 (nRows - startRow)) (+ startRow)
+                                !batches = sliceBatches opts pb idx hm rowIdxs
+                            eStep <- feedChunkBatchesM stepStage stepSink st acc batches
+                            case eStep of
+                              Left err -> pure (Left err)
+                              Right (st', acc', cont)
+                                | not cont || isEof -> Right <$> doneSink acc'
+                                | otherwise         -> go h ws False nextCarry (Just hm) st' acc'
+
+feedChunkBatchesM
+  :: Monad m
+  => (st -> BatchFrame -> m (Either QueryError (st, BatchFrame, Bool)))
+  -> (acc -> BatchFrame -> m (Either QueryError acc))
+  -> st
+  -> acc
+  -> [BatchFrame]
+  -> m (Either QueryError (st, acc, Bool))
+feedChunkBatchesM stepStage stepSink = go
+  where
+    go !st !acc [] = pure (Right (st, acc, True))
+    go !st !acc (bf:rest) = do
+      rSt <- stepStage st bf
+      case rSt of
+        Left err -> pure (Left err)
+        Right (st', bf', cont) -> do
+          rAcc <- if maskNone (bfActive bf')
+                    then pure (Right acc)
+                    else stepSink acc bf'
+          case rAcc of
+            Left err   -> pure (Left err)
+            Right acc' -> if cont then go st' acc' rest else pure (Right (st', acc', False))
+
 --------------------------------------------------------------------------------
 -- Multi-core parallel CSV execution (splits Stage 1 + Stage 2 across all cores!)
 --------------------------------------------------------------------------------
 
+-- | Concise alias for 'runCsvParallel'.
+runCsvPar :: Query s r -> BS.ByteString -> IO (Either QueryError r)
+runCsvPar = runCsvParallel
+
 -- | Execute a 'Query' in **parallel across all GHC capabilities** (@+RTS -N@).
 --
--- For stateless stages (e.g. 'where_', 'withDouble', 'overDouble', 'innerJoin',
--- 'semiJoin') paired with any 'Sink', splits the input CSV into @numCaps@
+-- For stateless stages (e.g. 'keep', ':=', '%~', '⋈')
+-- paired with any 'Sink', splits the input CSV into @numCaps@
 -- line-aligned chunks (when unquoted / fast-split safe, or splits indexed
 -- batches across workers when quotes are present), runs each slice independently
 -- on its own OS thread, and merges the associative 'Sink' accumulators!
 --
 -- Automatically falls back to sequential 'runCsvWithOptions' for small inputs
--- (< 256 KB), single-core RTS, or stateful stages ('scanDouble', 'taking').
+-- (< 256 KB), single-core RTS, or stateful stages (scans, 'taking').
 runCsvParallel :: Query s r -> BS.ByteString -> IO (Either QueryError r)
 runCsvParallel = runCsvParallelWithOptions COpts.defaultCsvOptions
 
 runCsvParallelWithOptions :: COpts.CsvOptions -> Query s r -> BS.ByteString -> IO (Either QueryError r)
-runCsvParallelWithOptions opts q@(Query (Stage isStateless st0 stepStage) (Sink acc0 stepSink mergeSink doneSink)) bs = do
+runCsvParallelWithOptions opts q@(Query (Stage isStateless st0 stepStage) (Sink acc0 stepSink mergeSink doneSink _)) bs = do
   caps <- getNumCapabilities
   let !nWorkers = min caps (min 12 (max 1 (BS.length bs `div` (2 * 1024 * 1024))))
   if not isStateless || nWorkers <= 1

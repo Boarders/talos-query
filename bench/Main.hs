@@ -1,11 +1,10 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE OverloadedLabels #-}
-{-# LANGUAGE OverloadedRecordDot #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeOperators #-}
 
--- | Throughput benchmark for @talos-query@'s 4,096-row vectorized bitmask
+-- | Throughput benchmark for @talos-query@ v2's 4,096-row vectorized bitmask
 -- execution engine (single-core AND multi-core parallel across @+RTS -N@).
 --
 -- Run with: @cabal bench talos-query-bench@
@@ -21,11 +20,10 @@ import qualified Data.Csv as Cassava
 import qualified Data.Csv.Streaming as CassavaS
 import Data.IORef (newIORef, readIORef)
 import qualified Data.Map.Strict as M
-import Talos.Query.Prelude
-import qualified Data.Text as T
 import qualified Data.Vector as V
 import GHC.Clock (getMonotonicTimeNSec)
 import System.Exit (exitFailure)
+import Talos.Query.Prelude
 import Text.Printf (printf)
 
 type TradeSchema =
@@ -35,6 +33,12 @@ type TradeSchema =
    , "price"    ::: Double
    , "fee"      ::: Double
    , "qty"      ::: Int64
+   ]
+
+type InstrumentSchema =
+  '[ "symbol" ::: Text
+   , "sector" ::: Text
+   , "beta"   ::: Double
    ]
 
 -- | Idiomatic cassava boilerplate needed to run the exact same queries:
@@ -185,54 +189,57 @@ main = do
       !ndj40k  = mkNdjson 40000
       !lenNdj  = BS.length ndj40k
 
-  refTbl <- mustRight "Ref" $
-    buildRefTableCsv refCsv "symbol" [("sector", RefText), ("beta", RefDouble)]
+  refTbl <- mustRight "Ref" (indexCsv @InstrumentSchema #symbol refCsv)
 
-  printf "talos-query vectorized bitmask benchmark (pure Haskell +simd, %d CPU caps)\n" caps
+  printf "talos-query v2 vectorized bitmask benchmark (pure Haskell +simd, %d CPU caps)\n" caps
   printf "Datasets: 80k wide CSV = %.2f MB | 320k wide CSV = %.2f MB | 40k NDJSON = %.2f MB\n\n"
     (fromIntegral len80k  / 1e6 :: Double)
     (fromIntegral len320k / 1e6 :: Double)
     (fromIntegral lenNdj  / 1e6 :: Double)
 
-  let qSelective = query @TradeSchema $ \r ->
-        where_ (r.exchange .== "IEX" .& r.qty .>= 8000)
-        ≫ (count &&& sumInt64Of r.qty &&& meanOf (r.price - r.fee))
+  let qSelective =
+        from @TradeSchema
+          ≫ keep (#exchange .== "IEX" ∧ #qty .>= 8000)
+          ≫ (count &&& sumInt64Of #qty &&& mean (#price - #fee))
 
-      qAplMasks = query @TradeSchema $ \r ->
-        let iex = r.exchange .== "IEX"
-            big = r.qty .>= 8000
-            hi  = r.price .> 300.0
-        in allRows
-           ≫ ( (,,,) <$> countWhere (iex .& big)
-                     <*> countWhere (iex .\ big)
-                     <*> vwapWhere (iex .& big) r.price r.qty
-                     <*> rate (iex .& hi)
-             )
+      qAplMasks =
+        from @TradeSchema
+          ≫ mask #iex (#exchange .== "IEX")
+          ≫ mask #big (#qty .>= 8000)
+          ≫ mask #hi  (#price .> 300.0)
+          ≫ ( (,,,) <$> ((#iex ∧ #big) ↓ count)
+                    <*> ((#iex ∖ #big) ↓ count)
+                    <*> ((#iex ∧ #big) ↓ vwap #price #qty)
+                    <*> rate (#iex ∧ #hi)
+            )
 
-      qGroupVwap = query @TradeSchema $ \r ->
-        where_ (r.qty .>= 5000)
-        ≫ by r.exchange ( (,,) <$> gCount <*> gVwap r.price r.qty <*> gRate (r.price .> 300.0) )
+      qGroupVwap =
+        from @TradeSchema
+          ≫ keep (#qty .>= 5000)
+          ≫ by #exchange ( (,,) <$> count <*> vwap #price #qty <*> rate (#price .> 300.0) )
 
-      qJoinGroup = query @TradeSchema $ \r ->
-        where_ (r.exchange .== "IEX")
-        ≫ innerJoin refTbl "symbol" [("sector", "sector")]
-        ≫ by (colT "sector") (gCount `gPair` gVwap r.price r.qty)
+      qJoinGroup =
+        from @TradeSchema
+          ≫ keep (#exchange .== "IEX")
+          ≫ #symbol ⋈ refTbl
+          ≫ by #sector (count &&& vwap #price #qty)
 
-      qScan = query @TradeSchema $ \r ->
-        where_ (r.exchange .== "IEX")
-        ≫ scanDouble "ewma" r.price (ewmaScan 0.1)
-        ≫ scanDouble "rm20" r.price (rollingMeanScan 20)
-        ≫ (meanOf (colD "ewma") &&& maxOf (colD "rm20"))
+      qScan =
+        from @TradeSchema
+          ≫ keep (#exchange .== "IEX")
+          ≫ #ewma ≔ #price ⨟ ewma 0.1
+          ≫ #rm20 ≔ #price ⨟ rollingMean 20
+          ≫ (mean #ewma &&& maxOf #rm20)
 
   -- Verify sequential == parallel == cassava exact agreement first!
   let !lbs80k  = LBS.fromStrict csv80k
       !lbs320k = LBS.fromStrict csv320k
   (c1c, (q1c, Just m1c)) <- mustRight "c1" (cassavaSelective lbs80k)
   (c1s, (q1s, Just m1s)) <- mustRight "s1" (runCsv qSelective csv80k)
-  (c1p, (q1p, Just m1p)) <- mustRight "p1" =<< runCsvParallel qSelective csv80k
+  (c1p, (q1p, Just m1p)) <- mustRight "p1" =<< run (csvPar csv80k) qSelective
   c3 <- mustRight "c3" (cassavaGroupVwap lbs80k)
   s3 <- mustRight "s3" (runCsv qGroupVwap csv80k)
-  p3 <- mustRight "p3" =<< runCsvParallel qGroupVwap csv80k
+  p3 <- mustRight "p3" =<< run (csvPar csv80k) qGroupVwap
   let closeD a b = abs (a - b) <= 1e-10 * max 1.0 (abs a)
       grpEq mA mB = M.keys mA == M.keys mB && all (\k ->
         case (mA M.! k, mB M.! k) of
@@ -247,12 +254,12 @@ main = do
   putStrLn "=== Head-to-Head vs Idiomatic cassava (320k rows / 30 cols, 62.9 MB) ==="
   cSel  <- bench "cassava (Streaming decodeByName): Selective IEX"       len320k 1 lbs320k (mustRight "cs1" . cassavaSelective)
   tqSel <- bench "talos-query (1 core):             Selective IEX"       len320k 5 csv320k (mustRight "ts1" . runCsv qSelective)
-  tpSel <- bench "talos-query (multi-core -N):      Selective IEX"       len320k 5 csv320k (\x -> mustRight "tp1" =<< runCsvParallel qSelective x)
+  tpSel <- bench "talos-query (multi-core -N):      Selective IEX"       len320k 5 csv320k (\x -> mustRight "tp1" =<< run (csvPar x) qSelective)
   printf "    -> Speedup vs cassava: %.1fx (1 core), %.1fx (multi-core)\n\n" (tqSel / cSel) (tpSel / cSel)
 
   cGrp  <- bench "cassava (Streaming decodeByName): GROUP BY + VWAP"     len320k 1 lbs320k (mustRight "cs2" . cassavaGroupVwap)
   tqGrp <- bench "talos-query (1 core):             GROUP BY + VWAP"     len320k 5 csv320k (mustRight "ts2" . runCsv qGroupVwap)
-  tpGrp <- bench "talos-query (multi-core -N):      GROUP BY + VWAP"     len320k 5 csv320k (\x -> mustRight "tp2" =<< runCsvParallel qGroupVwap x)
+  tpGrp <- bench "talos-query (multi-core -N):      GROUP BY + VWAP"     len320k 5 csv320k (\x -> mustRight "tp2" =<< run (csvPar x) qGroupVwap)
   printf "    -> Speedup vs cassava: %.1fx (1 core), %.1fx (multi-core)\n\n" (tqGrp / cGrp) (tpGrp / cGrp)
 
   putStrLn "=== Single-Core Vectorized Bitmask Engine (4,096-row batches, 80k rows / 30 cols) ==="
@@ -264,10 +271,10 @@ main = do
 
   printf "\n=== Multi-Core Parallel Bitmask Engine (%d caps, 320k rows / 30 cols, %.1f MB) ===\n"
     caps (fromIntegral len320k / 1e6 :: Double)
-  _ <- bench "1p. Parallel Selective Pushdown (IEX & qty>=8000)"      len320k 5 csv320k (\x -> mustRight "p1" =<< runCsvParallel qSelective x)
-  _ <- bench "2p. Parallel APL Multi-Mask Pivot KPIs (4 masks)"       len320k 5 csv320k (\x -> mustRight "p2" =<< runCsvParallel qAplMasks x)
-  _ <- bench "3p. Parallel Raw-Byte Hash GROUP BY + VWAP + rate"      len320k 5 csv320k (\x -> mustRight "p3" =<< runCsvParallel qGroupVwap x)
-  _ <- bench "4p. Parallel Hash Join + GROUP BY sector"               len320k 5 csv320k (\x -> mustRight "p4" =<< runCsvParallel qJoinGroup x)
+  _ <- bench "1p. Parallel Selective Pushdown (IEX & qty>=8000)"      len320k 5 csv320k (\x -> mustRight "p1" =<< run (csvPar x) qSelective)
+  _ <- bench "2p. Parallel APL Multi-Mask Pivot KPIs (4 masks)"       len320k 5 csv320k (\x -> mustRight "p2" =<< run (csvPar x) qAplMasks)
+  _ <- bench "3p. Parallel Raw-Byte Hash GROUP BY + VWAP + rate"      len320k 5 csv320k (\x -> mustRight "p3" =<< run (csvPar x) qGroupVwap)
+  _ <- bench "4p. Parallel Hash Join + GROUP BY sector"               len320k 5 csv320k (\x -> mustRight "p4" =<< run (csvPar x) qJoinGroup)
 
   putStrLn "\n=== Unified NDJSON Engine (exact same Query over talos JSON, 40k docs) ==="
   _ <- bench "N1. NDJSON Selective Pushdown (IEX & qty>=8000)"        lenNdj 5 ndj40k (mustRight "n1" . runNdjson qSelective)

@@ -43,6 +43,7 @@ library
     Talos.Query.Pipeline
     Talos.Query.Exec.Csv
     Talos.Query.Exec.Ndjson
+    Talos.Query.Source
   build-depends:
     , base                 >= 4.23 && < 5
     , bytestring           >= 0.12 && < 0.13
