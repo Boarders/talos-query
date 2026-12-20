@@ -162,6 +162,36 @@ prop_parallelMatchesSequential = withTests 10 $ property $ do
   parRes <- evalIO (run (csvPar   csvBS) q)
   parRes === seqRes
 
+prop_fastProjMatchesFullConfig :: Property
+prop_fastProjMatchesFullConfig = property $ do
+  n <- forAll $ Gen.int (Range.linear 1 300)
+  bsz <- forAll $ Gen.element [64, 128, 512, 4096]
+  rows <- forAll $ Gen.list (Range.singleton n) $ do
+    e <- Gen.element ["IEX", "NASDAQ", "NYSE", "BATS"]
+    s <- Gen.element ["AAPL", "NVDA", "MSFT", "GOOG"]
+    p <- (\k -> fromIntegral k / 100.0) <$> Gen.int (Range.linear 100 50000)
+    q <- Gen.int64 (Range.linear (-1000) 10000)
+    pure (e, s, p, q)
+  let (csvBS, _) = mkPairInputs rows
+      q = from @RowS
+        ≫ keep (#exchange .== "IEX" ∧ #qty .>= 0)
+        ≫ ( (count &&& sumInt64Of #qty &&& mean #price)
+            &&& by #symbol (count &&& sumOf #price)
+          )
+      cfgFast   = defaultRunConfig { rcProjectedFastPath = True,  rcMinFastPathBytes = 0, rcBatchSize = bsz }
+      cfgFull   = defaultRunConfig { rcProjectedFastPath = False, rcBatchSize = bsz }
+      cfgSmallB = defaultRunConfig { rcProjectedFastPath = True,  rcMinFastPathBytes = 0, rcBatchSize = 64 }
+  rFast <- evalIO (runWith cfgFast (csvBytes csvBS) q)
+  rFull <- evalIO (runWith cfgFull (csvBytes csvBS) q)
+  -- At the same batch size, projected SIMD fast path must match full RFC 4180 bit-for-bit
+  -- (including exact IEEE-754 Double parsing & summation order!).
+  rFast === rFull
+  -- Across different batch sizes, exact integer counts & sums must match bit-for-bit.
+  let qExact = from @RowS ≫ keep (#exchange .== "IEX" ∧ #qty .>= 0) ≫ by #symbol (count &&& sumInt64Of #qty)
+  rE1 <- evalIO (runWith cfgFast   (csvBytes csvBS) qExact)
+  rE2 <- evalIO (runWith cfgSmallB (csvBytes csvBS) qExact)
+  rE1 === rE2
+
 --------------------------------------------------------------------------------
 -- 3. v2 DSL Feature Tests (Scans, Split, Masked Setters, Joins, Zoom, SinkM)
 --------------------------------------------------------------------------------
@@ -275,6 +305,32 @@ unitTests = testGroup "Unit Tests (v2 DSL: Scans, Split, Masked Setters, Joins, 
       outBytes <- BS.readFile tmpPath
       let checkQ = fromAny ≫ (count &&& sumOf (double #price))
       assertEqual "re-read streamed file" (Right (2, 400.0)) (runCsv checkQ outBytes)
+
+  , testCase "RunConfig tuning + csvFile fast path, quote handoff & taking short-circuit" $ do
+      let rows = [(if even i then "IEX" else "NYSE", "AAPL", fromIntegral i + 0.5, fromIntegral i) | i <- [0 :: Int .. 4000]]
+          (plainBS, _) = mkPairInputs rows
+          -- Quoted row appended after >64 KiB of quote-free rows to force mid-file handoff!
+          quotedBS = plainBS <> "\"IEX\",\"AAPL\",999.5,4001\n"
+          plainPath  = "/tmp/talos_query_cfg_plain.csv"
+          quotedPath = "/tmp/talos_query_cfg_quoted.csv"
+      BS.writeFile plainPath plainBS
+      BS.writeFile quotedPath quotedBS
+      let q = from @RowS ≫ keep (#exchange .== "IEX") ≫ (count &&& sumInt64Of #qty)
+          qTake = from @RowS ≫ keep (#exchange .== "IEX") ≫ taking 5 ≫ vectorDouble #price
+          cfgFile = defaultRunConfig { rcFileChunkBytes = 65536, rcBatchSize = 128 }
+          cfgPar2 = defaultRunConfig { rcMaxThreads = Just 2, rcMinParallelBytes = 1024 }
+      rPlain  <- runWith cfgFile (csvFile plainPath) q
+      rQuoted <- runWith cfgFile (csvFile quotedPath) q
+      rTake   <- runWith cfgFile (csvFile plainPath) qTake
+      rPar2   <- runWith cfgPar2 (csvPar plainBS) q
+      rMem    <- run (csvBytes plainBS) q
+      rMemQ   <- run (csvBytes quotedBS) q
+      assertEqual "csvFile fast path matches in-memory" rMem rPlain
+      assertEqual "csvFile quote handoff matches in-memory" rMemQ rQuoted
+      assertEqual "csvPar rcMaxThreads=2 matches sequential" rMem rPar2
+      case rTake of
+        Left e  -> assertBool (show e) False
+        Right v -> assertEqual "csvFile taking 5 short-circuit" [0.5, 2.5, 4.5, 6.5, 8.5] (VP.toList v)
   ]
 
 main :: IO ()
@@ -284,6 +340,7 @@ main = defaultMain $ testGroup "talos-query v2 test suite"
       , testProperty "Bitmask compress (/) & masked sum/dot reductions match oracle" prop_maskCompressAndReductions
       , testProperty "Unified CSV == NDJSON == Haskell reference oracle" prop_csvNdjsonAndOracleAgree
       , testProperty "Multi-core parallel CSV matches sequential exactly" prop_parallelMatchesSequential
+      , testProperty "RunConfig projected SIMD fast path matches full RFC 4180 across batch sizes" prop_fastProjMatchesFullConfig
       ]
   , unitTests
   ]

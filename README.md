@@ -40,6 +40,11 @@ r1 <- run (csvBytes    rawCsv)  anomalyReport
 r2 <- run (csvPar      bigCsv)  anomalyReport
 r3 <- run (csvFile     "h.csv") anomalyReport
 r4 <- run (ndjsonBytes rawJson) anomalyReport
+
+-- Tune batch size, thread cap, chunking, or fast-path thresholds with `runWith`
+-- (`defaultRunConfig` is completely inlined away to machine literals at compile time!):
+let cfg = defaultRunConfig { rcBatchSize = 8192, rcMaxThreads = Just 8 }
+r5 <- runWith cfg (csvPar bigCsv) anomalyReport
 ```
 
 ## Benchmarks (100% Pure Haskell `+simd`, Apple Silicon M5 Max, GHC 10.0.1-rc1 `-O2`)
@@ -59,6 +64,6 @@ Measured on a 30-column wide trade CSV (80k rows = 15.7 MB single-core; 320k row
 
 ```bash
 cabal run talos-query-examples   # 7 House of Leaves & Library of Babel v2 examples
-cabal test all                   # 11 Hedgehog + unit tests (zero warnings!)
+cabal test all                   # 13 Hedgehog + unit tests (zero warnings!)
 cabal bench talos-query-bench    # Head-to-head vs cassava + multi-core benchmarks
 ```

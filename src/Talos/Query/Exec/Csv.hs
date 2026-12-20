@@ -4,25 +4,29 @@
 
 -- | CSV execution backend for @talos-query@:
 --
--- * 'runCsv' / 'runCsvWithOptions': in-memory 4,096-row vectorized bitmask
---   execution. Automatically uses the zero-copy projected 128-bit SIMD scanner
+-- * 'runCsv' / 'runCsvWithConfig': in-memory vectorized bitmask execution.
+--   Automatically uses the zero-copy projected 128-bit SIMD scanner
 --   ("Talos.Query.FastCsv") on quote-free CSVs (zero memcpy, L1\/L2-resident
 --   projected column offsets, skipping unreferenced columns via @POPCNT@!).
--- * 'runCsvFile' / 'runCsvFileWithOptions': bounded-memory streaming over
---   arbitrarily large CSV files (1 MiB IO chunks, reusing one Stage 1 workspace).
--- * 'runCsvParallel' / 'runCsvParallelWithOptions': **multi-core parallel**
---   vectorized CSV execution across all GHC capabilities (@+RTS -N@), splitting
---   on quote-safe row boundaries and merging associative 'Sink' accumulators!
+-- * 'runCsvFile' / 'runCsvFileWithConfig': bounded-memory streaming over
+--   arbitrarily large CSV files (also uses the projected SIMD fast path on
+--   quote-free chunks, seamlessly handing off to full RFC 4180 on quotes!).
+-- * 'runCsvParallel' / 'runCsvParallelWithConfig': **multi-core parallel**
+--   vectorized CSV execution across GHC capabilities (@+RTS -N@).
 module Talos.Query.Exec.Csv
   ( runCsv
   , runCsvWithOptions
+  , runCsvWithConfig
   , runCsvFile
   , runCsvFileWithOptions
+  , runCsvFileWithConfig
   , runCsvFileM
   , runCsvFileWithOptionsM
+  , runCsvFileWithConfigM
   , runCsvParallel
   , runCsvPar
   , runCsvParallelWithOptions
+  , runCsvParallelWithConfig
   ) where
 
 import Control.Concurrent (forkOn, getNumCapabilities, newEmptyMVar, putMVar, takeMVar)
@@ -40,11 +44,12 @@ import qualified Data.Text as T
 import qualified Data.Vector.Primitive as VP
 import GHC.Exts (Int(..), indexWord32Array#, word2Int#, word32ToWord#, (-#))
 import GHC.IO (unsafeDupablePerformIO)
-import System.IO (IOMode(..), hClose, openBinaryFile, withBinaryFile)
+import System.IO (Handle, IOMode(..), hClose, openBinaryFile, withBinaryFile)
 import Talos.Query.Batch
   ( BatchFrame(..), BatchSource(..), attachBatchMemo, csvToBatches
-  , defaultBatchSize, mkBatchFrame
+  , mkBatchFrame
   )
+import Talos.Query.Config (RunConfig(..), defaultRunConfig)
 import Talos.Query.Error (QueryError(..))
 import Talos.Query.FastCsv (ProjChunk(..), scanProjectedSlice)
 import Talos.Query.Mask (maskNone)
@@ -81,50 +86,56 @@ buildProjPlan hm reqCols =
                    []      -> maxC + 1
   in ProjPlan cMap c2s nextN k
 
-canUseFastProj :: COpts.CsvOptions -> Bool
-canUseFastProj opts =
-  not (COpts.csvTrimWhitespace opts)
+{-# INLINE canUseFastProj #-}
+canUseFastProj :: RunConfig -> COpts.CsvOptions -> Bool
+canUseFastProj cfg opts =
+  rcProjectedFastPath cfg
+  && not (COpts.csvTrimWhitespace opts)
   && COpts.csvCommentChar opts == Nothing
   && (COpts.csvNullValues opts == [BS.empty] || null (COpts.csvNullValues opts))
 
+{-# INLINE runProjectedChunk #-}
 runProjectedChunk
-  :: COpts.CsvOptions
+  :: Int
+  -> COpts.CsvOptions
   -> ProjPlan
   -> BS.ByteString
   -> st
   -> (st -> BatchFrame -> Either QueryError (st, BatchFrame, Bool))
   -> acc
   -> (acc -> BatchFrame -> Either QueryError acc)
-  -> IO (Either QueryError acc)
-runProjectedChunk opts (ProjPlan cMap c2s nextN k) body st0 stepStage acc0 stepSink = do
-  eRes <- scanProjectedSlice opts cMap c2s nextN k defaultBatchSize body st0 acc0 $ \st acc pc -> do
+  -> IO (Either QueryError (st, acc, Bool))
+runProjectedChunk batchSz opts (ProjPlan cMap c2s nextN k) body st0 stepStage acc0 stepSink =
+  scanProjectedSlice opts cMap c2s nextN k (max 64 batchSz) body st0 acc0 $ \st acc pc -> do
     let !bf = mkBatchFrame (pcRows pc) (CsvProjSource pc)
     (st', bf', cont) <- stepStage st bf
     !acc' <- if maskNone (bfActive bf')
                then Right acc
                else stepSink acc (attachBatchMemo bf')
     Right (st', acc', cont)
-  pure (snd <$> eRes)
 
 --------------------------------------------------------------------------------
 -- Single-Core In-Memory Execution ('runCsv')
 --------------------------------------------------------------------------------
 
--- | Execute a 'Query' over an in-memory CSV 'BS.ByteString' in 4,096-row
--- vectorized bitmask batches.
+-- | Execute a 'Query' over an in-memory CSV 'BS.ByteString' using 'defaultRunConfig'.
+{-# INLINE runCsv #-}
 runCsv :: Query s r -> BS.ByteString -> Either QueryError r
-runCsv = runCsvWithOptions COpts.defaultCsvOptions
+runCsv = runCsvWithConfig defaultRunConfig COpts.defaultCsvOptions
 
 -- | Execute a 'Query' over an in-memory CSV 'BS.ByteString' with explicit 'COpts.CsvOptions'.
---
--- For quote-free CSVs with statically known projected columns, automatically
--- runs the zero-copy projected 128-bit SIMD scanner ("Talos.Query.FastCsv")
--- with ZERO full-file copy and ZERO 30-column index allocation!
+{-# INLINE runCsvWithOptions #-}
 runCsvWithOptions :: COpts.CsvOptions -> Query s r -> BS.ByteString -> Either QueryError r
-runCsvWithOptions opts q@(Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ _)) bs
-  | canUseFastProj opts
+runCsvWithOptions = runCsvWithConfig defaultRunConfig
+
+-- | Execute a 'Query' over an in-memory CSV 'BS.ByteString' with explicit 'RunConfig'
+-- and 'COpts.CsvOptions'. Marked @INLINE@ so 'defaultRunConfig' constant-folds away!
+{-# INLINE runCsvWithConfig #-}
+runCsvWithConfig :: RunConfig -> COpts.CsvOptions -> Query s r -> BS.ByteString -> Either QueryError r
+runCsvWithConfig cfg opts q@(Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ _)) bs
+  | canUseFastProj cfg opts
   , Just reqCols <- queryNeededCols q
-  , BS.length bs >= 4096 =
+  , BS.length bs >= rcMinFastPathBytes cfg =
       let !bsClean = if COpts.csvStripUtf8Bom opts then CBuf.stripBomBS bs else bs
           !hasQ = case COpts.csvQuote opts of
                     Nothing -> False
@@ -144,86 +155,215 @@ runCsvWithOptions opts q@(Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ 
                       Left e   -> Left (CsvSourceError e)
                       Right hm ->
                         let !plan = buildProjPlan hm reqCols
-                        in case unsafeDupablePerformIO (runProjectedChunk optsNoQ plan body st0 stepStage acc0 stepSink) of
-                             Left err -> Left err
-                             Right a  -> Right (doneSink a)
+                        in case unsafeDupablePerformIO (runProjectedChunk (rcBatchSize cfg) optsNoQ plan body st0 stepStage acc0 stepSink) of
+                             Left err        -> Left err
+                             Right (_, a, _) -> Right (doneSink a)
   | otherwise = fallback
   where
     fallback = do
-      batches <- csvToBatches opts defaultBatchSize bs
+      batches <- csvToBatches opts (max 64 (rcBatchSize cfg)) bs
       runBatches q batches
 
 --------------------------------------------------------------------------------
 -- Bounded-Memory File Streaming ('runCsvFile', 'runCsvFileM')
 --------------------------------------------------------------------------------
 
+{-# INLINE runCsvFile #-}
 runCsvFile :: Query s r -> FilePath -> IO (Either QueryError r)
-runCsvFile = runCsvFileWithOptions COpts.defaultCsvOptions
+runCsvFile = runCsvFileWithConfig defaultRunConfig COpts.defaultCsvOptions
 
+{-# INLINE runCsvFileWithOptions #-}
 runCsvFileWithOptions :: COpts.CsvOptions -> Query s r -> FilePath -> IO (Either QueryError r)
-runCsvFileWithOptions opts (Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ _)) path =
+runCsvFileWithOptions = runCsvFileWithConfig defaultRunConfig
+
+-- | Stream a 'Query' over a CSV file in bounded memory with explicit 'RunConfig'.
+-- Quote-free chunks automatically run through the zero-copy projected SIMD fast path;
+-- if any chunk contains quotes, cleanly hands off to the full RFC 4180 scanner!
+runCsvFileWithConfig :: RunConfig -> COpts.CsvOptions -> Query s r -> FilePath -> IO (Either QueryError r)
+runCsvFileWithConfig cfg opts q@(Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ _)) path =
   withBinaryFile path ReadMode $ \h -> do
-    ws <- CScan.newScanWorkspace (1024 * 1024)
-    go h ws True BS.empty Nothing st0 acc0
+    let !chunkBytes = max 65536 (rcFileChunkBytes cfg)
+        !batchSz    = max 64 (rcBatchSize cfg)
+        !mReqCols   = if canUseFastProj cfg opts then queryNeededCols q else Nothing
+    case mReqCols of
+      Just reqCols -> streamFileFast h chunkBytes batchSz opts reqCols st0 stepStage acc0 stepSink doneSink
+      Nothing -> do
+        ws <- CScan.newScanWorkspace chunkBytes
+        streamFileFull h ws chunkBytes batchSz opts True BS.empty Nothing st0 stepStage acc0 stepSink doneSink
+
+streamFileFast
+  :: Handle
+  -> Int
+  -> Int
+  -> COpts.CsvOptions
+  -> [T.Text]
+  -> st
+  -> (st -> BatchFrame -> Either QueryError (st, BatchFrame, Bool))
+  -> acc
+  -> (acc -> BatchFrame -> Either QueryError acc)
+  -> (acc -> r)
+  -> IO (Either QueryError r)
+streamFileFast h chunkBytes batchSz opts reqCols st0 stepStage acc0 stepSink doneSink =
+  go True BS.empty Nothing st0 acc0
   where
-    chunkBytes = 1024 * 1024
-    go h ws isFirst carry mHdr !st !acc = do
+    !optsNoQ = opts { COpts.csvQuote = Nothing }
+    hasQuote bs = case COpts.csvQuote opts of
+      Nothing -> False
+      Just qb -> BS.elem qb bs
+
+    go isFirst carry mState !st !acc = do
       raw <- BS.hGetSome h chunkBytes
       let !chunk0 = if isFirst && COpts.csvStripUtf8Bom opts then CBuf.stripBomBS raw else raw
           !isEof  = BS.null raw
-      if isEof && BS.null carry
-        then case mHdr of
+          !buf    = if BS.null carry then chunk0 else carry <> chunk0
+      if BS.null buf
+        then case mState of
           Nothing -> pure (Left (CsvSourceError CsvE.MissingHeader))
           Just _  -> pure (Right (doneSink acc))
-        else do
-          pb <- if BS.null carry
-                  then pure (CBuf.fromByteStringRaw False chunk0)
-                  else CBuf.fromByteStringPair carry chunk0
-          eIdx <- CScan.indexCsvBufferWith CScan.defaultBackend (CScan.scanConfigFromOptions isEof opts) ws pb
-          case eIdx of
-            Left err -> pure (Left (CsvSourceError (CsvE.ScanFailure err)))
-            Right idx ->
-              let !nRows = CScan.ciRowCount idx
-              in if nRows == 0 && not isEof
-                   then go h ws False (CBuf.sliceToByteString pb 0 (CBuf.pbLen pb)) mHdr st acc
-                   else
-                     let (!eHdr, !startRow) = case mHdr of
-                           Just hm -> (Right hm, 0)
-                           Nothing -> case COD.findFirstDataRow opts pb idx 0 of
-                             Nothing -> (Left (CsvSourceError CsvE.MissingHeader), 0)
-                             Just hr -> case COD.parseHeaderRow opts pb idx hr of
-                               Left e   -> (Left (CsvSourceError e), 0)
-                               Right hm -> (Right hm, hr + 1)
-                     in case eHdr of
-                          Left err -> pure (Left err)
-                          Right hm ->
-                            let !nextCarry =
-                                  if isEof || nRows == 0
-                                    then BS.empty
-                                    else
-                                      let !lastRowEnd = lastRowEndOffset idx
-                                      in CBuf.sliceToByteString pb (lastRowEnd + 1) (CBuf.pbLen pb)
-                                !rowIdxs = VP.generate (max 0 (nRows - startRow)) (+ startRow)
-                                !batches = sliceBatches opts pb idx hm rowIdxs
-                            in case feedChunkBatches stepStage stepSink st acc batches of
-                                 Left err -> pure (Left err)
-                                 Right (st', acc', cont)
-                                   | not cont || isEof -> pure (Right (doneSink acc'))
-                                   | otherwise         -> go h ws False nextCarry (Just hm) st' acc'
+        else if hasQuote buf
+          then do
+            -- Seamless handoff to full RFC 4180 scanner when a quote is encountered!
+            ws <- CScan.newScanWorkspace chunkBytes
+            let !mHdr = fst <$> mState
+            streamFileFullFromBuf h ws chunkBytes batchSz opts buf isEof mHdr st stepStage acc stepSink doneSink
+          else case mState of
+            Nothing -> case BS.elemIndex 0x0A buf of
+              Nothing
+                | not isEof -> go False buf Nothing st acc
+                | otherwise -> do
+                    ws <- CScan.newScanWorkspace chunkBytes
+                    streamFileFullFromBuf h ws chunkBytes batchSz opts buf True Nothing st stepStage acc stepSink doneSink
+              Just hdrEnd ->
+                let !hdrLine = BS.take (hdrEnd + 1) buf
+                    !restBuf = BS.drop (hdrEnd + 1) buf
+                    !hdrPB   = CBuf.fromByteStringRaw False hdrLine
+                in case CScan.indexCsvBuffer CScan.defaultBackend (CScan.scanConfigFromOptions True optsNoQ) hdrPB of
+                     Left e -> pure (Left (CsvSourceError (CsvE.ScanFailure e)))
+                     Right hdrIdx -> case COD.parseHeaderRow optsNoQ hdrPB hdrIdx 0 of
+                       Left e   -> pure (Left (CsvSourceError e))
+                       Right hm ->
+                         let !plan = buildProjPlan hm reqCols
+                         in processBody restBuf isEof hm plan st acc
+            Just (hm, plan) ->
+              processBody buf isEof hm plan st acc
+
+    processBody buf isEof hm plan !st !acc
+      | BS.null buf =
+          if isEof
+            then pure (Right (doneSink acc))
+            else go False BS.empty (Just (hm, plan)) st acc
+      | otherwise =
+          let (!toScan, !nextCarry) =
+                if isEof
+                  then (buf, BS.empty)
+                  else case BS.elemIndexEnd 0x0A buf of
+                    Nothing  -> (BS.empty, buf)
+                    Just idx -> (BS.take (idx + 1) buf, BS.drop (idx + 1) buf)
+          in if BS.null toScan
+               then go False nextCarry (Just (hm, plan)) st acc
+               else do
+                 eRes <- scanProjectedSlice optsNoQ (planMap plan) (planC2S plan) (planNext plan) (planK plan)
+                           batchSz toScan st acc $ \s a pc -> do
+                             let !bf = mkBatchFrame (pcRows pc) (CsvProjSource pc)
+                             (s', bf', cont) <- stepStage s bf
+                             !a' <- if maskNone (bfActive bf')
+                                      then Right a
+                                      else stepSink a (attachBatchMemo bf')
+                             Right (s', a', cont)
+                 case eRes of
+                   Left err       -> pure (Left err)
+                   Right (st', acc', cont)
+                     | not cont || isEof -> pure (Right (doneSink acc'))
+                     | otherwise         -> go False nextCarry (Just (hm, plan)) st' acc'
+
+    planMap  (ProjPlan m _ _ _) = m
+    planC2S  (ProjPlan _ c _ _) = c
+    planNext (ProjPlan _ _ n _) = n
+    planK    (ProjPlan _ _ _ k) = k
+
+streamFileFull
+  :: Handle -> CScan.ScanWorkspace -> Int -> Int -> COpts.CsvOptions
+  -> Bool -> BS.ByteString -> Maybe COD.HeaderMap
+  -> st -> (st -> BatchFrame -> Either QueryError (st, BatchFrame, Bool))
+  -> acc -> (acc -> BatchFrame -> Either QueryError acc) -> (acc -> r)
+  -> IO (Either QueryError r)
+streamFileFull h ws chunkBytes batchSz opts isFirst carry mHdr !st stepStage !acc stepSink doneSink = do
+  raw <- BS.hGetSome h chunkBytes
+  let !chunk0 = if isFirst && COpts.csvStripUtf8Bom opts then CBuf.stripBomBS raw else raw
+      !isEof  = BS.null raw
+  if isEof && BS.null carry
+    then case mHdr of
+      Nothing -> pure (Left (CsvSourceError CsvE.MissingHeader))
+      Just _  -> pure (Right (doneSink acc))
+    else do
+      pb <- if BS.null carry
+              then pure (CBuf.fromByteStringRaw False chunk0)
+              else CBuf.fromByteStringPair carry chunk0
+      streamFileStepPB h ws chunkBytes batchSz opts pb isEof mHdr st stepStage acc stepSink doneSink
+
+streamFileFullFromBuf
+  :: Handle -> CScan.ScanWorkspace -> Int -> Int -> COpts.CsvOptions
+  -> BS.ByteString -> Bool -> Maybe COD.HeaderMap
+  -> st -> (st -> BatchFrame -> Either QueryError (st, BatchFrame, Bool))
+  -> acc -> (acc -> BatchFrame -> Either QueryError acc) -> (acc -> r)
+  -> IO (Either QueryError r)
+streamFileFullFromBuf h ws chunkBytes batchSz opts buf isEof mHdr !st stepStage !acc stepSink doneSink = do
+  let !pb = CBuf.fromByteStringRaw False buf
+  streamFileStepPB h ws chunkBytes batchSz opts pb isEof mHdr st stepStage acc stepSink doneSink
+
+streamFileStepPB
+  :: Handle -> CScan.ScanWorkspace -> Int -> Int -> COpts.CsvOptions
+  -> CBuf.PaddedBuffer -> Bool -> Maybe COD.HeaderMap
+  -> st -> (st -> BatchFrame -> Either QueryError (st, BatchFrame, Bool))
+  -> acc -> (acc -> BatchFrame -> Either QueryError acc) -> (acc -> r)
+  -> IO (Either QueryError r)
+streamFileStepPB h ws chunkBytes batchSz opts pb isEof mHdr !st stepStage !acc stepSink doneSink = do
+  eIdx <- CScan.indexCsvBufferWith CScan.defaultBackend (CScan.scanConfigFromOptions isEof opts) ws pb
+  case eIdx of
+    Left err -> pure (Left (CsvSourceError (CsvE.ScanFailure err)))
+    Right idx ->
+      let !nRows = CScan.ciRowCount idx
+      in if nRows == 0 && not isEof
+           then streamFileFull h ws chunkBytes batchSz opts False (CBuf.sliceToByteString pb 0 (CBuf.pbLen pb)) mHdr st stepStage acc stepSink doneSink
+           else
+             let (!eHdr, !startRow) = case mHdr of
+                   Just hm -> (Right hm, 0)
+                   Nothing -> case COD.findFirstDataRow opts pb idx 0 of
+                     Nothing -> (Left (CsvSourceError CsvE.MissingHeader), 0)
+                     Just hr -> case COD.parseHeaderRow opts pb idx hr of
+                       Left e   -> (Left (CsvSourceError e), 0)
+                       Right hm -> (Right hm, hr + 1)
+             in case eHdr of
+                  Left err -> pure (Left err)
+                  Right hm ->
+                    let !nextCarry =
+                          if isEof || nRows == 0
+                            then BS.empty
+                            else
+                              let !lastRowEnd = lastRowEndOffset idx
+                              in CBuf.sliceToByteString pb (lastRowEnd + 1) (CBuf.pbLen pb)
+                        !rowIdxs = VP.generate (max 0 (nRows - startRow)) (+ startRow)
+                        !batches = sliceBatches batchSz opts pb idx hm rowIdxs
+                    in case feedChunkBatches stepStage stepSink st acc batches of
+                         Left err -> pure (Left err)
+                         Right (st', acc', cont)
+                           | not cont || isEof -> pure (Right (doneSink acc'))
+                           | otherwise         -> streamFileFull h ws chunkBytes batchSz opts False nextCarry (Just hm) st' stepStage acc' stepSink doneSink
 
 lastRowEndOffset :: CScan.CsvIndex -> Int
 lastRowEndOffset (CScan.CsvIndex dOffs _ rowEnds (I# nRows#) _) =
   let !lastD# = word2Int# (word32ToWord# (indexWord32Array# rowEnds (nRows# -# 1#)))
   in I# (word2Int# (word32ToWord# (indexWord32Array# dOffs lastD#)))
 
-sliceBatches :: COpts.CsvOptions -> CBuf.PaddedBuffer -> CScan.CsvIndex -> COD.HeaderMap -> VP.Vector Int -> [BatchFrame]
-sliceBatches opts pb idx hm allRows = go 0
+sliceBatches :: Int -> COpts.CsvOptions -> CBuf.PaddedBuffer -> CScan.CsvIndex -> COD.HeaderMap -> VP.Vector Int -> [BatchFrame]
+sliceBatches batchSz opts pb idx hm allRows = go 0
   where
     !total = VP.length allRows
+    !step  = max 64 batchSz
     go !off
       | off >= total = []
       | otherwise    =
-          let !len = min defaultBatchSize (total - off)
+          let !len = min step (total - off)
               !sl  = VP.slice off len allRows
               !src = CsvBatchSource opts pb idx hm sl
           in mkBatchFrame len src : go (off + len)
@@ -246,19 +386,24 @@ feedChunkBatches stepStage stepSink = go
       if cont then go st' acc' rest else Right (st', acc', False)
 
 runCsvFileM :: MonadIO m => QueryM m s r -> FilePath -> m (Either QueryError r)
-runCsvFileM = runCsvFileWithOptionsM COpts.defaultCsvOptions
+runCsvFileM = runCsvFileWithConfigM defaultRunConfig COpts.defaultCsvOptions
 
 runCsvFileWithOptionsM
   :: MonadIO m => COpts.CsvOptions -> QueryM m s r -> FilePath -> m (Either QueryError r)
-runCsvFileWithOptionsM opts (QueryM (StageM st0 stepStage) (SinkM acc0 stepSink doneSink)) path = do
+runCsvFileWithOptionsM = runCsvFileWithConfigM defaultRunConfig
+
+runCsvFileWithConfigM
+  :: MonadIO m => RunConfig -> COpts.CsvOptions -> QueryM m s r -> FilePath -> m (Either QueryError r)
+runCsvFileWithConfigM cfg opts (QueryM (StageM st0 stepStage) (SinkM acc0 stepSink doneSink)) path = do
+  let !chunkBytes = max 65536 (rcFileChunkBytes cfg)
+      !batchSz    = max 64 (rcBatchSize cfg)
   h <- liftIO (openBinaryFile path ReadMode)
-  ws <- liftIO (CScan.newScanWorkspace (1024 * 1024))
-  res <- go h ws True BS.empty Nothing st0 acc0
+  ws <- liftIO (CScan.newScanWorkspace chunkBytes)
+  res <- go h ws chunkBytes batchSz True BS.empty Nothing st0 acc0
   liftIO (hClose h)
   pure res
   where
-    chunkBytes = 1024 * 1024
-    go h ws isFirst carry mHdr !st !acc = do
+    go h ws chunkBytes batchSz isFirst carry mHdr !st !acc = do
       raw <- liftIO (BS.hGetSome h chunkBytes)
       let !chunk0 = if isFirst && COpts.csvStripUtf8Bom opts then CBuf.stripBomBS raw else raw
           !isEof  = BS.null raw
@@ -276,7 +421,7 @@ runCsvFileWithOptionsM opts (QueryM (StageM st0 stepStage) (SinkM acc0 stepSink 
             Right idx ->
               let !nRows = CScan.ciRowCount idx
               in if nRows == 0 && not isEof
-                   then go h ws False (CBuf.sliceToByteString pb 0 (CBuf.pbLen pb)) mHdr st acc
+                   then go h ws chunkBytes batchSz False (CBuf.sliceToByteString pb 0 (CBuf.pbLen pb)) mHdr st acc
                    else
                      let (!eHdr, !startRow) = case mHdr of
                            Just hm -> (Right hm, 0)
@@ -295,13 +440,13 @@ runCsvFileWithOptionsM opts (QueryM (StageM st0 stepStage) (SinkM acc0 stepSink 
                                       let !lastRowEnd = lastRowEndOffset idx
                                       in CBuf.sliceToByteString pb (lastRowEnd + 1) (CBuf.pbLen pb)
                                 !rowIdxs = VP.generate (max 0 (nRows - startRow)) (+ startRow)
-                                !batches = sliceBatches opts pb idx hm rowIdxs
+                                !batches = sliceBatches batchSz opts pb idx hm rowIdxs
                             eStep <- feedChunkBatchesM stepStage stepSink st acc batches
                             case eStep of
                               Left err -> pure (Left err)
                               Right (st', acc', cont)
                                 | not cont || isEof -> Right <$> doneSink acc'
-                                | otherwise         -> go h ws False nextCarry (Just hm) st' acc'
+                                | otherwise         -> go h ws chunkBytes batchSz False nextCarry (Just hm) st' acc'
 
 feedChunkBatchesM
   :: Monad m
@@ -331,30 +476,44 @@ feedChunkBatchesM stepStage stepSink = go
 --------------------------------------------------------------------------------
 
 -- | Concise alias for 'runCsvParallel'.
+{-# INLINE runCsvPar #-}
 runCsvPar :: Query s r -> BS.ByteString -> IO (Either QueryError r)
 runCsvPar = runCsvParallel
 
 -- | Execute a 'Query' in **parallel across all GHC capabilities** (@+RTS -N@).
+{-# INLINE runCsvParallel #-}
 runCsvParallel :: Query s r -> BS.ByteString -> IO (Either QueryError r)
-runCsvParallel = runCsvParallelWithOptions COpts.defaultCsvOptions
+runCsvParallel = runCsvParallelWithConfig defaultRunConfig COpts.defaultCsvOptions
 
+{-# INLINE runCsvParallelWithOptions #-}
 runCsvParallelWithOptions :: COpts.CsvOptions -> Query s r -> BS.ByteString -> IO (Either QueryError r)
-runCsvParallelWithOptions opts q@(Query (Stage isStateless _ st0 stepStage) (Sink acc0 stepSink mergeSink doneSink _ _)) bs = do
+runCsvParallelWithOptions = runCsvParallelWithConfig defaultRunConfig
+
+-- | Execute a 'Query' in parallel with explicit 'RunConfig' and 'COpts.CsvOptions'.
+{-# INLINE runCsvParallelWithConfig #-}
+runCsvParallelWithConfig :: RunConfig -> COpts.CsvOptions -> Query s r -> BS.ByteString -> IO (Either QueryError r)
+runCsvParallelWithConfig cfg opts q@(Query (Stage isStateless _ st0 stepStage) (Sink acc0 stepSink mergeSink doneSink _ _)) bs = do
   caps <- getNumCapabilities
-  let !nWorkers = min caps (max 1 (BS.length bs `div` (512 * 1024)))
+  let !capLimit  = maybe caps (min caps . max 1) (rcMaxThreads cfg)
+      !minSlice  = max 1 (rcMinParallelBytes cfg)
+      !nWorkers  = min capLimit (max 1 (BS.length bs `div` minSlice))
   if not isStateless || nWorkers <= 1
-    then pure (runCsvWithOptions opts q bs)
+    then pure (runCsvWithConfig cfg opts q bs)
     else do
       let !bsClean = if COpts.csvStripUtf8Bom opts then CBuf.stripBomBS bs else bs
       case BS.elemIndex 0x0A bsClean of
-        Nothing -> pure (runCsvWithOptions opts q bs)
+        Nothing -> pure (runCsvWithConfig cfg opts q bs)
         Just hdrEnd ->
-          let !hdrLine = BS.take (hdrEnd + 1) bsClean
-              !body    = BS.drop (hdrEnd + 1) bsClean
-          in runFullParallelCsv opts q bsClean hdrLine body nWorkers st0 stepStage acc0 stepSink mergeSink doneSink
+          let !hdrLine   = BS.take (hdrEnd + 1) bsClean
+              !body      = BS.drop (hdrEnd + 1) bsClean
+              !batchSz   = max 64 (rcBatchSize cfg)
+              !allowFast = canUseFastProj cfg opts
+          in runFullParallelCsv batchSz allowFast opts q bsClean hdrLine body nWorkers st0 stepStage acc0 stepSink mergeSink doneSink
 
 runFullParallelCsv
-  :: COpts.CsvOptions
+  :: Int
+  -> Bool
+  -> COpts.CsvOptions
   -> Query s r
   -> BS.ByteString
   -> BS.ByteString
@@ -367,7 +526,7 @@ runFullParallelCsv
   -> (acc -> acc -> acc)
   -> (acc -> r)
   -> IO (Either QueryError r)
-runFullParallelCsv opts q bsClean hdrLine body nWorkers st0 stepStage acc0 stepSink mergeSink doneSink = do
+runFullParallelCsv !batchSz !allowFast opts q bsClean hdrLine body nWorkers st0 stepStage acc0 stepSink mergeSink doneSink = do
   let !hdrPB = CBuf.fromByteStringRaw False hdrLine
   case CScan.indexCsvBuffer CScan.defaultBackend (CScan.scanConfigFromOptions True opts) hdrPB of
     Left e -> pure (Left (CsvSourceError (CsvE.ScanFailure e)))
@@ -376,7 +535,7 @@ runFullParallelCsv opts q bsClean hdrLine body nWorkers st0 stepStage acc0 stepS
       Right hm -> do
         let !slices = splitByteStringOnNewlines nWorkers body
             !checkQuotes = COpts.csvQuote opts /= Nothing
-            !mProj = if canUseFastProj opts
+            !mProj = if allowFast
                        then buildProjPlan hm <$> queryNeededCols q
                        else Nothing
         mvars <- mapM (\(wid, sl) -> do
@@ -390,8 +549,8 @@ runFullParallelCsv opts q bsClean hdrLine body nWorkers st0 stepStage acc0 stepS
               else do
                 let !optsNoQ = opts { COpts.csvQuote = Nothing }
                 res <- case mProj of
-                         Just plan -> runProjectedChunk optsNoQ plan sl st0 stepStage acc0 stepSink
-                         Nothing   -> runSliceStreaming optsNoQ hm sl st0 stepStage acc0 stepSink
+                         Just plan -> fmap (\(_, a, _) -> a) <$> runProjectedChunk batchSz optsNoQ plan sl st0 stepStage acc0 stepSink
+                         Nothing   -> runSliceStreaming batchSz optsNoQ hm sl st0 stepStage acc0 stepSink
                 case res of
                   Left err -> putMVar mv (Just (Left err))
                   Right a  -> do
@@ -400,7 +559,7 @@ runFullParallelCsv opts q bsClean hdrLine body nWorkers st0 stepStage acc0 stepS
           pure mv) (zip [0..] slices)
         results <- mapM takeMVar mvars
         if any (== Nothing) (map (fmap (const ())) results)
-          then runStage2ParallelCsv opts bsClean nWorkers st0 stepStage acc0 stepSink mergeSink doneSink
+          then runStage2ParallelCsv batchSz opts bsClean nWorkers st0 stepStage acc0 stepSink mergeSink doneSink
           else pure $ do
             let eAccs = [e | Just e <- results]
             accs <- sequence eAccs
@@ -408,7 +567,8 @@ runFullParallelCsv opts q bsClean hdrLine body nWorkers st0 stepStage acc0 stepS
             Right (doneSink merged)
 
 runSliceStreaming
-  :: COpts.CsvOptions
+  :: Int
+  -> COpts.CsvOptions
   -> COD.HeaderMap
   -> BS.ByteString
   -> st
@@ -416,7 +576,7 @@ runSliceStreaming
   -> acc
   -> (acc -> BatchFrame -> Either QueryError acc)
   -> IO (Either QueryError acc)
-runSliceStreaming opts hm slice st0 stepStage acc0 stepSink
+runSliceStreaming batchSz opts hm slice st0 stepStage acc0 stepSink
   | BS.null slice = pure (Right acc0)
   | otherwise = do
       let !subSize = 512 * 1024
@@ -440,7 +600,7 @@ runSliceStreaming opts hm slice st0 stepStage acc0 stepSink
                     Right idx ->
                       let !nRows = CScan.ciRowCount idx
                           !rowIdxs = VP.generate nRows id
-                          !batches = sliceBatches opts pb idx hm rowIdxs
+                          !batches = sliceBatches batchSz opts pb idx hm rowIdxs
                       in case feedChunkBatches stepStage stepSink st acc batches of
                            Left err              -> pure (Left err)
                            Right (!st', !acc', !cont)
@@ -449,7 +609,8 @@ runSliceStreaming opts hm slice st0 stepStage acc0 stepSink
       go slice st0 acc0
 
 runStage2ParallelCsv
-  :: COpts.CsvOptions
+  :: Int
+  -> COpts.CsvOptions
   -> BS.ByteString
   -> Int
   -> st
@@ -459,8 +620,8 @@ runStage2ParallelCsv
   -> (acc -> acc -> acc)
   -> (acc -> r)
   -> IO (Either QueryError r)
-runStage2ParallelCsv opts bs caps st0 stepStage acc0 stepSink mergeSink doneSink =
-  case csvToBatches opts defaultBatchSize bs of
+runStage2ParallelCsv batchSz opts bs caps st0 stepStage acc0 stepSink mergeSink doneSink =
+  case csvToBatches opts batchSz bs of
     Left err -> pure (Left err)
     Right batches -> do
       let !groups = splitListInto caps batches

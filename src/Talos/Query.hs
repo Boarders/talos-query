@@ -29,6 +29,7 @@
 -- @
 module Talos.Query
   ( module Talos.Query.Error
+  , module Talos.Query.Config
   , module Talos.Query.Mask
   , module Talos.Query.Schema
   , module Talos.Query.Scan
@@ -42,6 +43,7 @@ module Talos.Query
   ) where
 
 import Talos.Query.Batch
+import Talos.Query.Config
 import Talos.Query.Error
 import Talos.Query.Exec.Csv
 import Talos.Query.Exec.Ndjson

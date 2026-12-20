@@ -361,9 +361,9 @@ scanProjectedSlice
   -> st
   -> acc
   -> (st -> acc -> ProjChunk -> Either QueryError (st, acc, Bool))
-  -> IO (Either QueryError (st, acc))
+  -> IO (Either QueryError (st, acc, Bool))
 scanProjectedSlice opts colMap colToSlot nextNeeded numProj batchSize bs st0 acc0 onBatch
-  | BS.null bs = pure (Right (st0, acc0))
+  | BS.null bs = pure (Right (st0, acc0, True))
   | otherwise = do
       let !(BSI.BS fptr bsLen) = bs
           !maxCol  = VP.length colToSlot - 1
@@ -404,7 +404,7 @@ scanProjectedSlice opts colMap colToSlot nextNeeded numProj batchSize bs st0 acc
                 else pure ()
 
             -- Main 64-byte SIMD block loop!
-            goBlock :: Int -> Int -> Int -> Int -> st -> acc -> IO (Either QueryError (st, acc))
+            goBlock :: Int -> Int -> Int -> Int -> st -> acc -> IO (Either QueryError (st, acc, Bool))
             goBlock !byteOff !row !col !fStart !st !acc
               | byteOff >= bsLen =
                   -- Handle trailing non-empty final row without '\n'
@@ -414,15 +414,15 @@ scanProjectedSlice opts colMap colToSlot nextNeeded numProj batchSize bs st0 acc
                       let !row' = row + 1
                       eRes <- flushBatch row' st acc
                       case eRes of
-                        Left err         -> pure (Left err)
-                        Right (st', a', _) -> pure (Right (st', a'))
+                        Left err             -> pure (Left err)
+                        Right (st', a', c')  -> pure (Right (st', a', c'))
                     else if row > 0
                       then do
                         eRes <- flushBatch row st acc
                         case eRes of
-                          Left err         -> pure (Left err)
-                          Right (st', a', _) -> pure (Right (st', a'))
-                      else pure (Right (st, acc))
+                          Left err             -> pure (Left err)
+                          Right (st', a', c')  -> pure (Right (st', a', c'))
+                      else pure (Right (st, acc, True))
               | otherwise = do
                   let !(I# bo#) = byteOff
                   !(W64# dMask#, W64# lMask#) <-
@@ -525,7 +525,7 @@ scanProjectedSlice opts colMap colToSlot nextNeeded numProj batchSize bs st0 acc
                             Left err -> pure (Left err)
                             Right (!st', !acc', !cont)
                               | cont      -> popStructurals byteOff sRem# lRem# 0 0 (nlPos + 1) st' acc'
-                              | otherwise -> pure (Right (st', acc'))
+                              | otherwise -> pure (Right (st', acc', False))
                         else popStructurals byteOff sRem# lRem# row' 0 (nlPos + 1) st acc
               | otherwise = do
                   let !bit#  = word2Int# (ctz64# sMask#)
@@ -553,7 +553,7 @@ scanProjectedSlice opts colMap colToSlot nextNeeded numProj batchSize bs st0 acc
                                 Left err -> pure (Left err)
                                 Right (!st', !acc', !cont)
                                   | cont      -> popStructurals byteOff sRem# lRem# 0 0 (pos + 1) st' acc'
-                                  | otherwise -> pure (Right (st', acc'))
+                                  | otherwise -> pure (Right (st', acc', False))
                             else popStructurals byteOff sRem# lRem# row' 0 (pos + 1) st acc
                     else do
                       recordCell row col fStart pos

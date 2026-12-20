@@ -3,21 +3,20 @@
 
 -- | NDJSON execution backend for @talos-query@ powered by @talos@'s pure-Haskell
 -- SIMD scanner and On-Demand 'ObjectQuery' engine.
---
--- Runs the **exact same 'Query' values** as "Talos.Query.Exec.Csv",
--- including gradual schemas, APL bitmask expressions, stateful scans, hash
--- joins, grouped aggregations, nested JSON paths (@.:@ / 'zoom'), and
--- cross-format emitters ('toCsv' / 'toNdjson').
 module Talos.Query.Exec.Ndjson
   ( runNdjson
+  , runNdjsonWithConfig
   , runNdjsonFile
+  , runNdjsonFileWithConfig
   , runNdjsonFileM
+  , runNdjsonFileWithConfigM
   ) where
 
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import qualified Data.ByteString as BS
 import System.IO (IOMode(..), hClose, openBinaryFile, withBinaryFile)
-import Talos.Query.Batch (BatchFrame(..), defaultBatchSize, ndjsonToBatches)
+import Talos.Query.Batch (BatchFrame(..), ndjsonToBatches)
+import Talos.Query.Config (RunConfig(..), defaultRunConfig)
 import Talos.Query.Error (QueryError)
 import Talos.Query.Mask (maskNone)
 import Talos.Query.Pipeline
@@ -25,20 +24,28 @@ import Talos.Query.Pipeline
   , runBatches
   )
 
--- | Execute a 'Query' over an in-memory NDJSON 'BS.ByteString' in 4,096-row
--- vectorized bitmask batches.
+-- | Execute a 'Query' over an in-memory NDJSON 'BS.ByteString' using 'defaultRunConfig'.
+{-# INLINE runNdjson #-}
 runNdjson :: Query s r -> BS.ByteString -> Either QueryError r
-runNdjson q bs = do
-  batches <- ndjsonToBatches defaultBatchSize bs
+runNdjson = runNdjsonWithConfig defaultRunConfig
+
+{-# INLINE runNdjsonWithConfig #-}
+runNdjsonWithConfig :: RunConfig -> Query s r -> BS.ByteString -> Either QueryError r
+runNdjsonWithConfig cfg q bs = do
+  batches <- ndjsonToBatches (max 64 (rcBatchSize cfg)) bs
   runBatches q batches
 
--- | Stream a 'Query' over an NDJSON file in bounded memory (1 MiB chunks split
--- on newline boundaries, 4,096-row batches).
+-- | Stream a 'Query' over an NDJSON file in bounded memory using 'defaultRunConfig'.
+{-# INLINE runNdjsonFile #-}
 runNdjsonFile :: Query s r -> FilePath -> IO (Either QueryError r)
-runNdjsonFile (Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ _)) path =
+runNdjsonFile = runNdjsonFileWithConfig defaultRunConfig
+
+runNdjsonFileWithConfig :: RunConfig -> Query s r -> FilePath -> IO (Either QueryError r)
+runNdjsonFileWithConfig cfg (Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ _)) path =
   withBinaryFile path ReadMode $ \h -> go h BS.empty st0 acc0
   where
-    chunkBytes = 1024 * 1024
+    !chunkBytes = max 65536 (rcFileChunkBytes cfg)
+    !batchSz    = max 64 (rcBatchSize cfg)
     go h carry !st !acc = do
       raw <- BS.hGetSome h chunkBytes
       let !isEof = BS.null raw
@@ -54,7 +61,7 @@ runNdjsonFile (Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ 
                     Just idx -> (BS.take (idx + 1) buf, BS.drop (idx + 1) buf)
           in if BS.null toProcess && not isEof
                then go h nextCarry st acc
-               else case ndjsonToBatches defaultBatchSize toProcess of
+               else case ndjsonToBatches batchSz toProcess of
                  Left err -> pure (Left err)
                  Right batches -> case feedBatches stepStage stepSink st acc batches of
                    Left err -> pure (Left err)
@@ -63,14 +70,19 @@ runNdjsonFile (Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ 
                      | otherwise         -> go h nextCarry st' acc'
 
 -- | Stream a monadic 'QueryM' over an NDJSON file in bounded memory.
+{-# INLINE runNdjsonFileM #-}
 runNdjsonFileM :: MonadIO m => QueryM m s r -> FilePath -> m (Either QueryError r)
-runNdjsonFileM (QueryM (StageM st0 stepStage) (SinkM acc0 stepSink doneSink)) path = do
+runNdjsonFileM = runNdjsonFileWithConfigM defaultRunConfig
+
+runNdjsonFileWithConfigM :: MonadIO m => RunConfig -> QueryM m s r -> FilePath -> m (Either QueryError r)
+runNdjsonFileWithConfigM cfg (QueryM (StageM st0 stepStage) (SinkM acc0 stepSink doneSink)) path = do
   h <- liftIO (openBinaryFile path ReadMode)
   res <- go h BS.empty st0 acc0
   liftIO (hClose h)
   pure res
   where
-    chunkBytes = 1024 * 1024
+    !chunkBytes = max 65536 (rcFileChunkBytes cfg)
+    !batchSz    = max 64 (rcBatchSize cfg)
     go h carry !st !acc = do
       raw <- liftIO (BS.hGetSome h chunkBytes)
       let !isEof = BS.null raw
@@ -86,7 +98,7 @@ runNdjsonFileM (QueryM (StageM st0 stepStage) (SinkM acc0 stepSink doneSink)) pa
                     Just idx -> (BS.take (idx + 1) buf, BS.drop (idx + 1) buf)
           in if BS.null toProcess && not isEof
                then go h nextCarry st acc
-               else case ndjsonToBatches defaultBatchSize toProcess of
+               else case ndjsonToBatches batchSz toProcess of
                  Left err -> pure (Left err)
                  Right batches -> do
                    eStep <- feedBatchesM stepStage stepSink st acc batches

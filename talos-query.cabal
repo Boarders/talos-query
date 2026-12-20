@@ -33,6 +33,7 @@ library
     Talos.Query
     Talos.Query.Prelude
     Talos.Query.Error
+    Talos.Query.Config
     Talos.Query.Mask
     Talos.Query.Schema
     Talos.Query.Scan
