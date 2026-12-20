@@ -55,7 +55,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Short as SBS
 import qualified Data.HashMap.Strict as HM
 import qualified Data.HashSet as HS
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
 import Data.Kind (Type)
 import Data.Proxy (Proxy(..))
 import qualified Data.Talos.Csv.Internal.Buffer as CBuf
@@ -70,12 +70,14 @@ import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Primitive.Mutable as VPM
 import Data.Word (Word64)
 import GHC.Exts
+import GHC.Int (Int32(..))
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 import Talos.Query.Batch
   ( BatchFrame(..), BatchSource(..), ColData(..), csvColIndexOf, csvToBatches
   , ndjsonToBatches, readColDouble, readColInt64, readColText
   )
 import Talos.Query.Error (QueryError(..))
+import Talos.Query.FastCsv (ProjChunk(..), copyAddrToShort#)
 import Talos.Query.Mask (Mask(..))
 import Talos.Query.Schema
   ( Label(..), RefColKind(..), ReflectSchema(..), labelText )
@@ -274,6 +276,40 @@ probeRefIndices (RefTable idxMap _ _ _) keyCol bf =
   case HM.lookup keyCol (bfDerived bf) of
     Just (ColText tv) -> Right (probeTextVec idxMap (bfActive bf) tv)
     _ -> case bfSource bf of
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup keyCol colMap of
+          Nothing -> Left (MissingField keyCol)
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in runST $ do
+                 mv <- VPM.replicate n (-1 :: Int)
+                 mw <- VPM.replicate nw (0 :: Word64)
+                 let goW !wIdx
+                       | wIdx >= nw = do
+                           v  <- VP.unsafeFreeze mv
+                           ws <- VP.unsafeFreeze mw
+                           pure (Right (v, Mask n ws))
+                       | otherwise =
+                           let !base = wIdx `shiftL` 6
+                               !w0   = VP.unsafeIndex activeWs wIdx
+                               goB !w !hitAcc
+                                 | w == 0 = VPM.unsafeWrite mw wIdx hitAcc >> goW (wIdx + 1)
+                                 | otherwise = do
+                                     let !bit = countTrailingZeros w
+                                         !idx = base + bit
+                                         !off = slotOff + idx
+                                         !(I32# s32#) = VP.unsafeIndex starts off
+                                         !(I32# e32#) = VP.unsafeIndex ends   off
+                                     !sbs <- copyAddrToShort# base# (int32ToInt# s32#) (int32ToInt# e32#)
+                                     case HM.lookup sbs idxMap of
+                                       Nothing -> goB (w .&. (w - 1)) hitAcc
+                                       Just ri -> do
+                                         VPM.unsafeWrite mv idx ri
+                                         goB (w .&. (w - 1)) (hitAcc .|. (1 `shiftL` bit))
+                           in goB w0 0
+                 goW 0
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm keyCol
         let !hq# = if hasQ then 1# else 0#

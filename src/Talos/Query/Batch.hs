@@ -27,6 +27,7 @@ module Talos.Query.Batch
   , BatchSource(..)
   , BatchFrame(..)
   , mkBatchFrame
+  , attachBatchMemo
   , zoomBatchFrame
   , batchHeaders
     -- * Constructing batches from CSV, NDJSON, and memory
@@ -51,6 +52,7 @@ module Talos.Query.Batch
   , evalPrefixTextMask
   , evalNonEmptyMask
   , evalInt64Mask
+  , evalInt64MaskCaching
   , evalDoubleMask
   , evalBoolMask
     -- * Raw CSV cell formatting (for zero-copy pass-through setters!)
@@ -64,7 +66,7 @@ import Data.Bits (countTrailingZeros, shiftL, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Short as SBS
 import qualified Data.HashMap.Strict as HM
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
 import qualified Data.Talos.Decode as JsonD
 import qualified Data.Talos.Error as JsonE
 import qualified Data.Talos.Internal.Buffer as JBuf
@@ -95,7 +97,11 @@ import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Primitive.Mutable as VPM
 import Data.Word (Word64)
 import GHC.Exts
-import GHC.Int (Int64(..))
+import GHC.Int (Int32(..), Int64(..))
+import Talos.Query.FastCsv
+  ( ProjChunk(..), decodeTextAddr#, eqAddrShort#, hasPrefixAddrShort#
+  , isNullAddr#, parseBoolAddr#, parseDoubleAddr#, parseInt64Addr#
+  )
 
 -- | Default columnar batch size: 4,096 rows = 64 x Word64 = 512 bytes per 'Mask',
 -- 32 KB per unboxed 'Double'/'Int64' column (L1/L2 cache resident!).
@@ -122,6 +128,7 @@ data BatchSource
       , cbsHeader  :: !COD.HeaderMap
       , cbsRowIdxs :: !(VP.Vector Int) -- ^ 0-based row indices into 'cbsIdx'
       }
+  | CsvProjSource !ProjChunk
   | NdjsonBatchSource
       { nbsBuf       :: !JBuf.PaddedBuffer
       , nbsIdx       :: !JScan.StructuralIndex
@@ -132,6 +139,13 @@ data BatchSource
       , mbsCols    :: !(HM.HashMap T.Text ColData)
       }
 
+-- | Pure lazy per-batch memoization table (exploits GHC thunk sharing so a column
+-- read multiple times by an 'Applicative' 'Sink' or 'GroupAgg' is parsed ONLY ONCE!).
+data BatchMemo = BatchMemo
+  { bmDoubles :: !(HM.HashMap T.Text (Either QueryError (VP.Vector Double)))
+  , bmInt64s  :: !(HM.HashMap T.Text (Either QueryError (VP.Vector Int64)))
+  }
+
 -- | One 4,096-row vectorized batch flowing through the query pipeline.
 data BatchFrame = BatchFrame
   { bfLen        :: !Int
@@ -140,17 +154,36 @@ data BatchFrame = BatchFrame
   , bfDerived    :: !(HM.HashMap T.Text ColData)
   , bfDropped    :: !(HM.HashMap T.Text ())
   , bfJsonPrefix :: ![T.Text] -- ^ Active JSON object focus prefix (empty outside 'zoom')
+  , bfMemo       :: !(Maybe BatchMemo)
   }
 
 -- | Construct a fresh 'BatchFrame' with all rows active and empty overlays.
 {-# INLINE mkBatchFrame #-}
 mkBatchFrame :: Int -> BatchSource -> BatchFrame
-mkBatchFrame n src = BatchFrame n (maskTrue n) src HM.empty HM.empty []
+mkBatchFrame n src = BatchFrame n (maskTrue n) src HM.empty HM.empty [] Nothing
+
+-- | Attach lazy per-column memoization thunks for the current active mask.
+-- Columns never requested are never forced; columns read multiple times (e.g.
+-- @#price@ in both @vwap@ and @rate (#price .> 300)@) are parsed ONCE!
+attachBatchMemo :: BatchFrame -> BatchFrame
+attachBatchMemo bf = case bfSource bf of
+  CsvProjSource (ProjChunk _ _ colMap _ _ _ _) ->
+    let !bfRaw = bf { bfMemo = Nothing }
+        !mD = HM.mapWithKey (\k _ -> readColDouble k bfRaw) colMap
+        !mI = HM.mapWithKey (\k _ -> readColInt64  k bfRaw) colMap
+    in bf { bfMemo = Just (BatchMemo mD mI) }
+  CsvBatchSource _ _ _ hm _ ->
+    let !bfRaw = bf { bfMemo = Nothing }
+        !cols  = V.toList (COD.headerColumns hm)
+        !mD    = HM.fromList [(k, readColDouble k bfRaw) | k <- cols]
+        !mI    = HM.fromList [(k, readColInt64  k bfRaw) | k <- cols]
+    in bf { bfMemo = Just (BatchMemo mD mI) }
+  _ -> bf
 
 -- | Focus a 'BatchFrame' into a nested JSON object field (used by @zoom #col@).
 {-# INLINE zoomBatchFrame #-}
 zoomBatchFrame :: T.Text -> BatchFrame -> BatchFrame
-zoomBatchFrame seg bf = bf { bfJsonPrefix = bfJsonPrefix bf ++ [seg], bfDerived = HM.empty }
+zoomBatchFrame seg bf = bf { bfJsonPrefix = bfJsonPrefix bf ++ [seg], bfDerived = HM.empty, bfMemo = Nothing }
 
 -- | Return the ordered column names of a 'BatchFrame' (excluding dropped columns,
 -- appending newly added derived columns).
@@ -158,6 +191,7 @@ batchHeaders :: BatchFrame -> [T.Text]
 batchHeaders bf =
   let base = case bfSource bf of
         CsvBatchSource _ _ _ hm _ -> V.toList (COD.headerColumns hm)
+        CsvProjSource pc          -> HM.keys (pcColMap pc)
         NdjsonBatchSource{}       -> []
         MemBatchSource hs _       -> hs
       kept = filter (\h -> not (HM.member h (bfDropped bf))) base
@@ -174,6 +208,7 @@ memBatch n cols = BatchFrame
   , bfDerived    = HM.empty
   , bfDropped    = HM.empty
   , bfJsonPrefix = []
+  , bfMemo       = Nothing
   }
 
 --------------------------------------------------------------------------------
@@ -365,6 +400,28 @@ evalEqTextMask colName target bf =
                         !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
                     in go (w .&. (w - 1)) acc'
           in go w0 0
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Left (MissingField colName)
+          Just slot ->
+            let !slotOff  = slot * stride
+                !shortTgt = SBS.toShort (TE.encodeUtf8 target)
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in Right $ Mask n $ VP.generate nw $ \wIdx ->
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     go !w !acc
+                       | w == 0    = acc
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !off = slotOff + base + bit
+                               !(I32# s32#) = VP.unsafeIndex starts off
+                               !(I32# e32#) = VP.unsafeIndex ends   off
+                               !hit = eqAddrShort# shortTgt base# (int32ToInt# s32#) (int32ToInt# e32#)
+                               !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                           in go (w .&. (w - 1)) acc'
+                 in go w0 0
       NdjsonBatchSource pb idx docStarts -> do
         tv <- extractNdjsonText [colName] (bfActive bf) pb idx docStarts
         Right (evalTextVecMask (== target) (bfActive bf) tv)
@@ -409,6 +466,30 @@ evalInTextMask colName targets bf =
                         !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
                     in go (w .&. (w - 1)) acc'
           in go w0 0
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Left (MissingField colName)
+          Just slot ->
+            let !slotOff   = slot * stride
+                !shortTgts = map (SBS.toShort . TE.encodeUtf8) targets
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+                matchAny _ _ [] = False
+                matchAny s# e# (t:ts) = eqAddrShort# t base# s# e# || matchAny s# e# ts
+            in Right $ Mask n $ VP.generate nw $ \wIdx ->
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     go !w !acc
+                       | w == 0    = acc
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !off = slotOff + base + bit
+                               !(I32# s32#) = VP.unsafeIndex starts off
+                               !(I32# e32#) = VP.unsafeIndex ends   off
+                               !hit = matchAny (int32ToInt# s32#) (int32ToInt# e32#) shortTgts
+                               !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                           in go (w .&. (w - 1)) acc'
+                 in go w0 0
       NdjsonBatchSource pb idx docStarts -> do
         tv <- extractNdjsonText [colName] (bfActive bf) pb idx docStarts
         Right (evalTextVecMask (`elem` targets) (bfActive bf) tv)
@@ -451,6 +532,28 @@ evalPrefixTextMask colName pfx bf =
                         !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
                     in go (w .&. (w - 1)) acc'
           in go w0 0
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Left (MissingField colName)
+          Just slot ->
+            let !slotOff  = slot * stride
+                !shortPfx = SBS.toShort (TE.encodeUtf8 pfx)
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in Right $ Mask n $ VP.generate nw $ \wIdx ->
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     go !w !acc
+                       | w == 0    = acc
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !off = slotOff + base + bit
+                               !(I32# s32#) = VP.unsafeIndex starts off
+                               !(I32# e32#) = VP.unsafeIndex ends   off
+                               !hit = hasPrefixAddrShort# shortPfx base# (int32ToInt# s32#) (int32ToInt# e32#)
+                               !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                           in go (w .&. (w - 1)) acc'
+                 in go w0 0
       NdjsonBatchSource pb idx docStarts -> do
         tv <- extractNdjsonText [colName] (bfActive bf) pb idx docStarts
         Right (evalTextVecMask (pfx `T.isPrefixOf`) (bfActive bf) tv)
@@ -493,6 +596,27 @@ evalNonEmptyMask colName bf =
                                !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
                            in go (w .&. (w - 1)) acc'
                  in go w0 0
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Right (maskFalse (bfLen bf))
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in Right $ Mask n $ VP.generate nw $ \wIdx ->
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     go !w !acc
+                       | w == 0    = acc
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !off = slotOff + base + bit
+                               !(I32# s32#) = VP.unsafeIndex starts off
+                               !(I32# e32#) = VP.unsafeIndex ends   off
+                               !hit = not (isNullAddr# base# (int32ToInt# s32#) (int32ToInt# e32#))
+                               !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                           in go (w .&. (w - 1)) acc'
+                 in go w0 0
       NdjsonBatchSource pb idx docStarts -> do
         tv <- extractNdjsonOptText [colName] (bfActive bf) pb idx docStarts
         Right (evalMaybeVecMask (bfActive bf) tv)
@@ -503,6 +627,51 @@ evalNonEmptyMask colName bf =
         Just (ColOptText tv)    -> Right (evalMaybeVecMask (bfActive bf) tv)
         Just (ColText tv)       -> Right (evalTextVecMask (not . T.null) (bfActive bf) tv)
         Just _                  -> Right (bfActive bf)
+
+-- | Evaluate an @Int64 -> Bool@ predicate on a direct column while simultaneously
+-- caching the parsed 'VP.Vector Int64' (avoiding double-parsing when downstream
+-- sinks like 'vwap' or 'sumInt64Of' aggregate the same filtered column!).
+evalInt64MaskCaching :: T.Text -> (Int64 -> Bool) -> BatchFrame -> Either QueryError (Mask, Maybe (VP.Vector Int64))
+evalInt64MaskCaching colName p bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just _  -> (\m -> (m, Nothing)) <$> evalInt64Mask colName p bf
+    Nothing -> case bfSource bf of
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Left (MissingField colName)
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in Right $ runST $ do
+                 mv <- VPM.unsafeNew n
+                 mw <- VPM.replicate nw (0 :: Word64)
+                 let goW !wIdx
+                       | wIdx >= nw = do
+                           v  <- VP.unsafeFreeze mv
+                           ws <- VP.unsafeFreeze mw
+                           pure (Mask n ws, Just v)
+                       | otherwise =
+                           let !base = wIdx `shiftL` 6
+                               !w0   = VP.unsafeIndex activeWs wIdx
+                               goB !w !acc
+                                 | w == 0 = VPM.unsafeWrite mw wIdx acc >> goW (wIdx + 1)
+                                 | otherwise = do
+                                     let !bit = countTrailingZeros w
+                                         !idx = base + bit
+                                         !off = slotOff + idx
+                                         !(I32# s32#) = VP.unsafeIndex starts off
+                                         !(I32# e32#) = VP.unsafeIndex ends   off
+                                     case parseInt64Addr# base# (int32ToInt# s32#) (int32ToInt# e32#) of
+                                       (# _ | #) -> goB (w .&. (w - 1)) acc
+                                       (# | i# #) -> do
+                                         let !val = I64# i#
+                                         VPM.unsafeWrite mv idx val
+                                         let !acc' = if p val then acc .|. (1 `shiftL` bit) else acc
+                                         goB (w .&. (w - 1)) acc'
+                           in goB w0 0
+                 goW 0
+      _ -> (\m -> (m, Nothing)) <$> evalInt64Mask colName p bf
 
 -- | Evaluate an @Int64 -> Bool@ predicate directly on raw CSV bytes across
 -- active bits (zero intermediate 'VP.Vector' allocation!).
@@ -516,7 +685,33 @@ evalInt64Mask colName p bf =
     Nothing | not (null (bfJsonPrefix bf)) -> do
       v <- readJsonPathInt64 (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
       Right (evalPrimVecMask p (bfActive bf) v)
+    Nothing | Just memo <- bfMemo bf, Just ev <- HM.lookup colName (bmInt64s memo) -> do
+      v <- ev
+      Right (evalPrimVecMask p (bfActive bf) v)
     Nothing -> case bfSource bf of
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Left (MissingField colName)
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in Right $ Mask n $ VP.generate nw $ \wIdx ->
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     go !w !acc
+                       | w == 0    = acc
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !off = slotOff + base + bit
+                               !(I32# s32#) = VP.unsafeIndex starts off
+                               !(I32# e32#) = VP.unsafeIndex ends   off
+                               !hit = case parseInt64Addr# base# (int32ToInt# s32#) (int32ToInt# e32#) of
+                                        (# _ | #)  -> False
+                                        (# | i# #) -> p (I64# i#)
+                               !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                           in go (w .&. (w - 1)) acc'
+                 in go w0 0
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
         let !hq# = if hasQ then 1# else 0#
@@ -566,7 +761,33 @@ evalDoubleMask colName p bf =
     Nothing | not (null (bfJsonPrefix bf)) -> do
       v <- readJsonPathDouble (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
       Right (evalPrimVecMask p (bfActive bf) v)
+    Nothing | Just memo <- bfMemo bf, Just ev <- HM.lookup colName (bmDoubles memo) -> do
+      v <- ev
+      Right (evalPrimVecMask p (bfActive bf) v)
     Nothing -> case bfSource bf of
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Left (MissingField colName)
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in Right $ Mask n $ VP.generate nw $ \wIdx ->
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     go !w !acc
+                       | w == 0    = acc
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !off = slotOff + base + bit
+                               !(I32# s32#) = VP.unsafeIndex starts off
+                               !(I32# e32#) = VP.unsafeIndex ends   off
+                               !hit = case parseDoubleAddr# base# (int32ToInt# s32#) (int32ToInt# e32#) of
+                                        (# _ | #)  -> False
+                                        (# | d# #) -> p (D# d#)
+                               !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                           in go (w .&. (w - 1)) acc'
+                 in go w0 0
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
         let !hq# = if hasQ then 1# else 0#
@@ -642,6 +863,29 @@ evalBoolMask colName bf =
                         !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
                     in go (w .&. (w - 1)) acc'
           in go w0 0
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Left (MissingField colName)
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in Right $ Mask n $ VP.generate nw $ \wIdx ->
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex activeWs wIdx
+                     go !w !acc
+                       | w == 0    = acc
+                       | otherwise =
+                           let !bit = countTrailingZeros w
+                               !off = slotOff + base + bit
+                               !(I32# s32#) = VP.unsafeIndex starts off
+                               !(I32# e32#) = VP.unsafeIndex ends   off
+                               !hit = case parseBoolAddr# base# (int32ToInt# s32#) (int32ToInt# e32#) of
+                                        (# _ | #) -> False
+                                        (# | b #) -> b
+                               !acc' = if hit then acc .|. (1 `shiftL` bit) else acc
+                           in go (w .&. (w - 1)) acc'
+                 in go w0 0
       NdjsonBatchSource pb idx docStarts -> do
         m <- extractNdjsonBool [colName] (bfActive bf) pb idx docStarts
         Right (maskAnd (bfActive bf) m)
@@ -719,7 +963,37 @@ readColDouble colName bf =
     Just _             -> Left (TypeMismatch colName "Expected Double column")
     Nothing | not (null (bfJsonPrefix bf)) ->
       readJsonPathDouble (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
+    Nothing | Just memo <- bfMemo bf, Just ev <- HM.lookup colName (bmDoubles memo) -> ev
     Nothing -> case bfSource bf of
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Left (MissingField colName)
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in runST $ do
+                 mv <- VPM.unsafeNew n
+                 let goW !wIdx
+                       | wIdx >= nw = Right <$> VP.unsafeFreeze mv
+                       | otherwise  =
+                           let !base = wIdx `shiftL` 6
+                               !w0   = VP.unsafeIndex activeWs wIdx
+                               goB !w
+                                 | w == 0    = goW (wIdx + 1)
+                                 | otherwise =
+                                     let !bit = countTrailingZeros w
+                                         !idx = base + bit
+                                         !off = slotOff + idx
+                                         !(I32# s32#) = VP.unsafeIndex starts off
+                                         !(I32# e32#) = VP.unsafeIndex ends   off
+                                     in case parseDoubleAddr# base# (int32ToInt# s32#) (int32ToInt# e32#) of
+                                          (# err | #) -> pure (Left (CsvSourceError err))
+                                          (# | d# #)  -> do
+                                            VPM.unsafeWrite mv idx (D# d#)
+                                            goB (w .&. (w - 1))
+                           in goB w0
+                 goW 0
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
         let !hq# = if hasQ then 1# else 0#
@@ -768,7 +1042,37 @@ readColInt64 colName bf =
     Just _            -> Left (TypeMismatch colName "Expected Int64 column")
     Nothing | not (null (bfJsonPrefix bf)) ->
       readJsonPathInt64 (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
+    Nothing | Just memo <- bfMemo bf, Just ev <- HM.lookup colName (bmInt64s memo) -> ev
     Nothing -> case bfSource bf of
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Left (MissingField colName)
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in runST $ do
+                 mv <- VPM.unsafeNew n
+                 let goW !wIdx
+                       | wIdx >= nw = Right <$> VP.unsafeFreeze mv
+                       | otherwise  =
+                           let !base = wIdx `shiftL` 6
+                               !w0   = VP.unsafeIndex activeWs wIdx
+                               goB !w
+                                 | w == 0    = goW (wIdx + 1)
+                                 | otherwise =
+                                     let !bit = countTrailingZeros w
+                                         !idx = base + bit
+                                         !off = slotOff + idx
+                                         !(I32# s32#) = VP.unsafeIndex starts off
+                                         !(I32# e32#) = VP.unsafeIndex ends   off
+                                     in case parseInt64Addr# base# (int32ToInt# s32#) (int32ToInt# e32#) of
+                                          (# err | #) -> pure (Left (CsvSourceError err))
+                                          (# | i# #)  -> do
+                                            VPM.unsafeWrite mv idx (I64# i#)
+                                            goB (w .&. (w - 1))
+                           in goB w0
+                 goW 0
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
         let !hq# = if hasQ then 1# else 0#
@@ -818,6 +1122,33 @@ readColText colName bf =
     Nothing | not (null (bfJsonPrefix bf)) ->
       readJsonPathText (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
     Nothing -> case bfSource bf of
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Left (MissingField colName)
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in runST $ do
+                 mv <- VM.replicate n T.empty
+                 let goW !wIdx
+                       | wIdx >= nw = Right <$> V.unsafeFreeze mv
+                       | otherwise  =
+                           let !base = wIdx `shiftL` 6
+                               !w0   = VP.unsafeIndex activeWs wIdx
+                               goB !w
+                                 | w == 0    = goW (wIdx + 1)
+                                 | otherwise = do
+                                     let !bit = countTrailingZeros w
+                                         !idx = base + bit
+                                         !off = slotOff + idx
+                                         !(I32# s32#) = VP.unsafeIndex starts off
+                                         !(I32# e32#) = VP.unsafeIndex ends   off
+                                         !t = decodeTextAddr# base# (int32ToInt# s32#) (int32ToInt# e32#)
+                                     VM.unsafeWrite mv idx t
+                                     goB (w .&. (w - 1))
+                           in goB w0
+                 goW 0
       CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs -> do
         I# colIdx# <- csvColIndexOf hm colName
         let !hq# = if hasQ then 1# else 0#
@@ -906,6 +1237,43 @@ readColOptDouble colName bf =
                                                             goB (w .&. (w - 1)) (validAcc .|. (1 `shiftL` bit))
                            in goB w0 0
                  goW 0
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Right (VP.replicate (bfLen bf) 0.0, maskFalse (bfLen bf))
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in runST $ do
+                 mv <- VPM.replicate n (0.0 :: Double)
+                 mw <- VPM.replicate nw (0 :: Word64)
+                 let goW !wIdx
+                       | wIdx >= nw = do
+                           v <- VP.unsafeFreeze mv
+                           ws <- VP.unsafeFreeze mw
+                           pure (Right (v, Mask n ws))
+                       | otherwise =
+                           let !base = wIdx `shiftL` 6
+                               !w0   = VP.unsafeIndex activeWs wIdx
+                               goB !w !validAcc
+                                 | w == 0 = VPM.unsafeWrite mw wIdx validAcc >> goW (wIdx + 1)
+                                 | otherwise =
+                                     let !bit = countTrailingZeros w
+                                         !idx = base + bit
+                                         !off = slotOff + idx
+                                         !(I32# s32#) = VP.unsafeIndex starts off
+                                         !(I32# e32#) = VP.unsafeIndex ends   off
+                                         !s# = int32ToInt# s32#
+                                         !e# = int32ToInt# e32#
+                                     in if isNullAddr# base# s# e#
+                                          then goB (w .&. (w - 1)) validAcc
+                                          else case parseDoubleAddr# base# s# e# of
+                                            (# err | #) -> pure (Left (CsvSourceError err))
+                                            (# | d# #)  -> do
+                                              VPM.unsafeWrite mv idx (D# d#)
+                                              goB (w .&. (w - 1)) (validAcc .|. (1 `shiftL` bit))
+                           in goB w0 0
+                 goW 0
       NdjsonBatchSource pb idx docStarts -> do
         (v, m) <- extractNdjsonOptDouble [colName] (bfActive bf) pb idx docStarts
         Right (v, m)
@@ -964,6 +1332,43 @@ readColOptInt64 colName bf =
                                                             goB (w .&. (w - 1)) (validAcc .|. (1 `shiftL` bit))
                            in goB w0 0
                  goW 0
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Right (VP.replicate (bfLen bf) 0, maskFalse (bfLen bf))
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in runST $ do
+                 mv <- VPM.replicate n (0 :: Int64)
+                 mw <- VPM.replicate nw (0 :: Word64)
+                 let goW !wIdx
+                       | wIdx >= nw = do
+                           v <- VP.unsafeFreeze mv
+                           ws <- VP.unsafeFreeze mw
+                           pure (Right (v, Mask n ws))
+                       | otherwise =
+                           let !base = wIdx `shiftL` 6
+                               !w0   = VP.unsafeIndex activeWs wIdx
+                               goB !w !validAcc
+                                 | w == 0 = VPM.unsafeWrite mw wIdx validAcc >> goW (wIdx + 1)
+                                 | otherwise =
+                                     let !bit = countTrailingZeros w
+                                         !idx = base + bit
+                                         !off = slotOff + idx
+                                         !(I32# s32#) = VP.unsafeIndex starts off
+                                         !(I32# e32#) = VP.unsafeIndex ends   off
+                                         !s# = int32ToInt# s32#
+                                         !e# = int32ToInt# e32#
+                                     in if isNullAddr# base# s# e#
+                                          then goB (w .&. (w - 1)) validAcc
+                                          else case parseInt64Addr# base# s# e# of
+                                            (# err | #) -> pure (Left (CsvSourceError err))
+                                            (# | i# #)  -> do
+                                              VPM.unsafeWrite mv idx (I64# i#)
+                                              goB (w .&. (w - 1)) (validAcc .|. (1 `shiftL` bit))
+                           in goB w0 0
+                 goW 0
       NdjsonBatchSource pb idx docStarts -> do
         (v, m) <- extractNdjsonOptInt64 [colName] (bfActive bf) pb idx docStarts
         Right (v, m)
@@ -1013,6 +1418,37 @@ readColOptText colName bf =
                                                         goB (w .&. (w - 1))
                            in goB w0
                  goW 0
+      CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+        case HM.lookup colName colMap of
+          Nothing -> Right (V.replicate (bfLen bf) Nothing)
+          Just slot ->
+            let !slotOff = slot * stride
+                !(Mask n activeWs) = bfActive bf
+                !nw = VP.length activeWs
+            in runST $ do
+                 mv <- VM.replicate n Nothing
+                 let goW !wIdx
+                       | wIdx >= nw = Right <$> V.unsafeFreeze mv
+                       | otherwise  =
+                           let !base = wIdx `shiftL` 6
+                               !w0   = VP.unsafeIndex activeWs wIdx
+                               goB !w
+                                 | w == 0    = goW (wIdx + 1)
+                                 | otherwise = do
+                                     let !bit = countTrailingZeros w
+                                         !idx = base + bit
+                                         !off = slotOff + idx
+                                         !(I32# s32#) = VP.unsafeIndex starts off
+                                         !(I32# e32#) = VP.unsafeIndex ends   off
+                                         !s# = int32ToInt# s32#
+                                         !e# = int32ToInt# e32#
+                                     if isNullAddr# base# s# e#
+                                       then goB (w .&. (w - 1))
+                                       else do
+                                         VM.unsafeWrite mv idx (Just (decodeTextAddr# base# s# e#))
+                                         goB (w .&. (w - 1))
+                           in goB w0
+                 goW 0
       NdjsonBatchSource pb idx docStarts ->
         extractNdjsonOptText [colName] (bfActive bf) pb idx docStarts
       MemBatchSource _ cols -> case HM.lookup colName cols of
@@ -1032,6 +1468,34 @@ readJsonPathDouble path0 bf =
   NdjsonBatchSource pb idx docStarts ->
     extractNdjsonDouble path (bfActive bf) pb idx docStarts
   CsvBatchSource{} -> case path of
+    [colName] -> readColDouble colName bf
+    (colName : subPath) -> do
+      rawJsonTexts <- readColText colName bf
+      let !(Mask n activeWs) = bfActive bf
+          !dec = JQ.runObjectQuery (JQ.fieldPath @Double subPath)
+      runST $ do
+        mv <- VPM.replicate n (0.0 :: Double)
+        let !nw = VP.length activeWs
+            goW !wIdx
+              | wIdx >= nw = Right <$> VP.unsafeFreeze mv
+              | otherwise  =
+                  let !base = wIdx `shiftL` 6
+                      !w0   = VP.unsafeIndex activeWs wIdx
+                      goB !w
+                        | w == 0    = goW (wIdx + 1)
+                        | otherwise =
+                            let !bit = countTrailingZeros w
+                                !idx = base + bit
+                                !jbs = TE.encodeUtf8 (V.unsafeIndex rawJsonTexts idx)
+                            in case decodeJsonCell dec jbs of
+                                 Left err -> pure (Left (JsonSourceError err))
+                                 Right v  -> do
+                                   VPM.unsafeWrite mv idx v
+                                   goB (w .&. (w - 1))
+                  in goB w0
+        goW 0
+    []        -> Left (CustomQueryError "Empty JSON path")
+  CsvProjSource{} -> case path of
     [colName] -> readColDouble colName bf
     (colName : subPath) -> do
       rawJsonTexts <- readColText colName bf
@@ -1100,6 +1564,9 @@ readJsonPathInt64 path0 bf =
   MemBatchSource{} -> case path of
     [colName] -> readColInt64 colName bf
     _         -> Left (CustomQueryError "Nested JSON paths not supported on MemBatchSource")
+  CsvProjSource{} -> case path of
+    [colName] -> readColInt64 colName bf
+    _         -> Left (CustomQueryError "Nested JSON paths require full CSV source")
 
 readJsonPathText :: [T.Text] -> BatchFrame -> Either QueryError (V.Vector T.Text)
 readJsonPathText path0 bf =
@@ -1138,6 +1605,9 @@ readJsonPathText path0 bf =
   MemBatchSource{} -> case path of
     [colName] -> readColText colName bf
     _         -> Left (CustomQueryError "Nested JSON paths not supported on MemBatchSource")
+  CsvProjSource{} -> case path of
+    [colName] -> readColText colName bf
+    _         -> Left (CustomQueryError "Nested JSON paths require full CSV source")
 
 readJsonPathBool :: [T.Text] -> BatchFrame -> Either QueryError Mask
 readJsonPathBool path0 bf =
@@ -1179,6 +1649,9 @@ readJsonPathBool path0 bf =
     MemBatchSource{} -> case path of
       [colName] -> evalBoolMask colName (bf { bfJsonPrefix = [] })
       _         -> Left (CustomQueryError "Nested JSON paths not supported on MemBatchSource")
+    CsvProjSource{} -> case path of
+      [colName] -> evalBoolMask colName (bf { bfJsonPrefix = [] })
+      _         -> Left (CustomQueryError "Nested JSON paths require full CSV source")
 
 --------------------------------------------------------------------------------
 -- NDJSON column extractors via talos ObjectQuery (masked — only active rows!)

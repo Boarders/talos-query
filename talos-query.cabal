@@ -36,6 +36,7 @@ library
     Talos.Query.Mask
     Talos.Query.Schema
     Talos.Query.Scan
+    Talos.Query.FastCsv
     Talos.Query.Batch
     Talos.Query.Expr
     Talos.Query.HashAgg

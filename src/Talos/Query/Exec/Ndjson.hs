@@ -35,7 +35,7 @@ runNdjson q bs = do
 -- | Stream a 'Query' over an NDJSON file in bounded memory (1 MiB chunks split
 -- on newline boundaries, 4,096-row batches).
 runNdjsonFile :: Query s r -> FilePath -> IO (Either QueryError r)
-runNdjsonFile (Query (Stage _ st0 stepStage) (Sink acc0 stepSink _ doneSink _)) path =
+runNdjsonFile (Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ _)) path =
   withBinaryFile path ReadMode $ \h -> go h BS.empty st0 acc0
   where
     chunkBytes = 1024 * 1024

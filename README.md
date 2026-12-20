@@ -44,16 +44,16 @@ r4 <- run (ndjsonBytes rawJson) anomalyReport
 
 ## Benchmarks (100% Pure Haskell `+simd`, Apple Silicon M5 Max, GHC 10.0.1-rc1 `-O2`)
 
-Measured on a 30-column wide trade CSV (80k rows = 15.7 MB single-core; 320k rows = 62.9 MB multi-core) and 40k NDJSON documents:
+Measured on a 30-column wide trade CSV (80k rows = 15.7 MB single-core; 320k rows = 62.9 MB multi-core, 18 CPU caps) and 40k NDJSON documents:
 
-| Workload | `cassava` (Streaming) | `talos-query` v2 (1 core) | `talos-query` v2 (`csvPar`, `-N`) | Speedup vs `cassava` |
-| :--- | ---: | ---: | ---: | ---: |
-| **Selective Bitmask Pushdown** (`IEX ∧ qty >= 8000`) | 58.4 MB/s | **1,621 MB/s** *(80k: 1,873 MB/s)* | **7,085 MB/s (7.1 GB/s)** | **27.7× / 121×** |
-| **Raw-Byte Hash `GROUP BY` + VWAP + Rate** | 65.1 MB/s | **1,194 MB/s** *(80k: 1,293 MB/s)* | **7,031 MB/s (7.0 GB/s)** | **18.3× / 108×** |
-| **APL Multi-Mask Pivot KPIs** (4 masks, 1 pass) | — | **1,442 MB/s** | **7,124 MB/s (7.1 GB/s)** | — |
-| **Schema-Typed Hash Join** (`#symbol ⋈ ref`) + `by #sector` | — | **1,480 MB/s** | **6,628 MB/s (6.6 GB/s)** | — |
-| **Fused Mealy Scans** (`ewma 0.1` + `rollingMean 20`) | — | **1,674 MB/s** | *(sequential stateful)* | — |
-| **Unified NDJSON** (`talos`, Selective / `GROUP BY`) | — | **400 MB/s** / **231 MB/s** | — | — |
+| Workload | `cassava` (Haskell) | Polars 2.2 (Rust) | Rust `ByteRecord` | `talos-query` v2 (1 core) | `talos-query` v2 (`csvPar`, `-N`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **Selective Bitmask Pushdown** (`IEX ∧ qty >= 8000`) | 65.9 MB/s | 1,858 / 14,748 MB/s | 1,511 / 10,951 MB/s | **3,217 MB/s** *(80k: 3,702)* | **26,010 MB/s (26.0 GB/s)** |
+| **Raw-Byte Hash `GROUP BY` + VWAP + Rate** | 67.5 MB/s | 1,986 / 9,639 MB/s | 1,254 / 8,795 MB/s | **2,720 MB/s** *(80k: 2,826)* | **21,836 MB/s (21.8 GB/s)** |
+| **APL Multi-Mask Pivot KPIs** (4 masks, 1 pass) | — | — | — | **2,258 MB/s** | **17,380 MB/s (17.4 GB/s)** |
+| **Schema-Typed Hash Join** (`#symbol ⋈ ref`) + `by #sector` | — | — | — | **3,040 MB/s** | **16,334 MB/s (16.3 GB/s)** |
+| **Fused Mealy Scans** (`ewma 0.1` + `rollingMean 20`) | — | — | — | **3,854 MB/s** | *(sequential stateful)* |
+| **Unified NDJSON** (`talos`, Selective / `GROUP BY`) | — | — | — | **480 MB/s** / **283 MB/s** | — |
 
 ## Running
 

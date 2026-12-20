@@ -44,6 +44,7 @@ module Talos.Query.Expr
     Expr(..)
   , MaskExpr
   , directColName
+  , exprCols
   , prefixExprPath
     -- * Column references & gradual typing helpers
   , colD
@@ -273,6 +274,72 @@ directColName (EColOptInt64 n)  = Just n
 directColName (EColOptText n)   = Just n
 directColName (EJsonObj [n])    = Just n
 directColName _                 = Nothing
+
+-- | Collect all column names referenced anywhere in an 'Expr' (used by the
+-- zero-copy projected SIMD CSV scanner to skip unreferenced columns!).
+exprCols :: Expr s a -> [T.Text]
+exprCols e = case e of
+  EColDouble n       -> [n]
+  EColInt64 n        -> [n]
+  EColText n         -> [n]
+  EColBool n         -> [n]
+  EColOptDouble n    -> [n]
+  EColOptInt64 n     -> [n]
+  EColOptText n      -> [n]
+  EJsonObj (n:_)     -> [n]
+  EJsonObj []        -> []
+  EJsonDouble (n:_)  -> [n]
+  EJsonDouble []     -> []
+  EJsonInt64 (n:_)   -> [n]
+  EJsonInt64 []      -> []
+  EJsonText (n:_)    -> [n]
+  EJsonText []       -> []
+  EJsonBool (n:_)    -> [n]
+  EJsonBool []       -> []
+  ELitDouble _       -> []
+  ELitInt64 _        -> []
+  ELitText _         -> []
+  EAsDouble a        -> exprCols a
+  EAddD a b          -> exprCols a ++ exprCols b
+  ESubD a b          -> exprCols a ++ exprCols b
+  EMulD a b          -> exprCols a ++ exprCols b
+  EDivD a b          -> exprCols a ++ exprCols b
+  ENegD a            -> exprCols a
+  EAbsD a            -> exprCols a
+  EMapD _ a          -> exprCols a
+  EAddI a b          -> exprCols a ++ exprCols b
+  ESubI a b          -> exprCols a ++ exprCols b
+  EMulI a b          -> exprCols a ++ exprCols b
+  ENegI a            -> exprCols a
+  EAbsI a            -> exprCols a
+  EIndicator m       -> exprCols m
+  EIfMaskD m a b     -> exprCols m ++ exprCols a ++ exprCols b
+  EIfMaskI m a b     -> exprCols m ++ exprCols a ++ exprCols b
+  ECoalesceD _ a     -> exprCols a
+  ECoalesceI _ a     -> exprCols a
+  ECoalesceT _ a     -> exprCols a
+  EMapT _ a          -> exprCols a
+  MAll               -> []
+  MNone              -> []
+  MAnd a b           -> exprCols a ++ exprCols b
+  MOr a b            -> exprCols a ++ exprCols b
+  MXor a b           -> exprCols a ++ exprCols b
+  MAndNot a b        -> exprCols a ++ exprCols b
+  MNot a             -> exprCols a
+  MEqText a _        -> exprCols a
+  MInText a _        -> exprCols a
+  MPrefixText a _    -> exprCols a
+  MInKeySet a _      -> exprCols a
+  MNonEmpty n        -> [n]
+  MPredDouble a _    -> exprCols a
+  MPredInt64 a _     -> exprCols a
+  MPredText a _      -> exprCols a
+  MCmpDD a _ b       -> exprCols a ++ exprCols b
+  MCmpII a _ b       -> exprCols a ++ exprCols b
+  MCmpTT a _ b       -> exprCols a ++ exprCols b
+  EScan _ a _        -> exprCols a
+  EScanSeg _ m a _   -> exprCols m ++ exprCols a
+  EScanRst _ k a _   -> exprCols k ++ exprCols a
 
 -- | Prefix every column/JSON leaf inside an 'Expr' with an outer JSON path.
 prefixExprPath :: [T.Text] -> Expr inner a -> Expr outer a

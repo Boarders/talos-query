@@ -21,6 +21,7 @@ module Talos.Query.HashAgg
   , lookupRawSlice#
   , lookupTextKey
   , dictSize
+  , dictKeysShort
   , dictKeysText
     -- * Batch group-ID assignment (assigns dense Int group IDs per active row)
   , assignCsvGroupIds
@@ -31,6 +32,8 @@ import Control.Monad.ST (ST)
 import Data.Bits (countTrailingZeros, shiftL, xor, (.&.))
 import qualified Data.ByteString.Short as SBS
 import Data.ByteString.Short.Internal (ShortByteString(..))
+import qualified Data.HashMap.Strict as HM
+import Data.Int (Int32)
 import Data.Primitive.ByteArray
   ( ByteArray(..), MutableByteArray(..), copyByteArray, newByteArray
   , unsafeFreezeByteArray
@@ -42,6 +45,7 @@ import qualified Data.Talos.Csv.OnDemand as COD
 import qualified Data.Talos.Csv.Options as COpts
 import Talos.Query.Batch (BatchFrame(..), BatchSource(..), csvColIndexOf)
 import Talos.Query.Error (QueryError(..))
+import Talos.Query.FastCsv (ProjChunk(..), copyAddrToShort#, eqShortAddr#, hashAddr#)
 import Talos.Query.Mask (Mask(..))
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -51,6 +55,7 @@ import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Primitive.Mutable as VPM
 import Data.Word (Word64)
 import GHC.Exts
+import GHC.Int (Int32(..))
 import GHC.ST (ST(..))
 import GHC.Word (Word64(..))
 
@@ -86,6 +91,12 @@ nextPow2 n = go 16
 {-# INLINE dictSize #-}
 dictSize :: RawKeyDict s -> ST s Int
 dictSize d = VPM.unsafeRead (rkdCap d) 1
+
+dictKeysShort :: RawKeyDict s -> ST s (V.Vector SBS.ShortByteString)
+dictKeysShort d = do
+  !cnt <- VPM.unsafeRead (rkdCap d) 1
+  keys <- VM.unsafeRead (rkdKeys d) 0
+  V.generateM cnt (VM.unsafeRead keys)
 
 dictKeysText :: RawKeyDict s -> ST s (V.Vector T.Text)
 dictKeysText d = do
@@ -237,6 +248,41 @@ lookupTextKey d t =
   let !(SBS ba#) = SBS.toShort (TE.encodeUtf8 t)
   in lookupRawSlice# d ba# 0# (sizeofByteArray# ba#)
 
+-- | Intern a raw unquoted @Addr#@ CSV slice into 'RawKeyDict' (ZERO allocation on hits!).
+{-# INLINE internRawAddr# #-}
+internRawAddr# :: RawKeyDict s -> Addr# -> Int# -> Int# -> ST s Int
+internRawAddr# d base# s# e# = do
+  !cap <- VPM.unsafeRead (rkdCap d) 0
+  !cnt <- VPM.unsafeRead (rkdCap d) 1
+  if cnt * 2 >= cap
+    then growDict d >> internRawAddr# d base# s# e#
+    else do
+      slots  <- VM.unsafeRead (rkdSlots d) 0
+      hashes <- VM.unsafeRead (rkdHashes d) 0
+      keys   <- VM.unsafeRead (rkdKeys d) 0
+      let !h    = hashAddr# base# s# e#
+          !mask = cap - 1
+          probe !slot = do
+            !gid <- VPM.unsafeRead slots slot
+            if gid < 0
+              then do
+                !k <- copyAddrToShort# base# s# e#
+                VM.unsafeWrite keys cnt k
+                VPM.unsafeWrite slots slot cnt
+                VPM.unsafeWrite hashes slot h
+                VPM.unsafeWrite (rkdCap d) 1 (cnt + 1)
+                pure cnt
+              else do
+                !sh <- VPM.unsafeRead hashes slot
+                if sh == h
+                  then do
+                    !k <- VM.unsafeRead keys gid
+                    if eqShortAddr# k base# s# e#
+                      then pure gid
+                      else probe ((slot + 1) .&. mask)
+                  else probe ((slot + 1) .&. mask)
+      probe (fromIntegral h .&. mask)
+
 -- | Assign dense 0-based group IDs for every active row in a CSV batch,
 -- hashing raw bytes directly with ZERO 'T.Text' allocation on existing keys!
 assignCsvGroupIds
@@ -246,6 +292,32 @@ assignCsvGroupIds
   -> ST s (Either QueryError (VP.Vector Int))
 assignCsvGroupIds dict colName bf =
   case bfSource bf of
+    CsvProjSource (ProjChunk _ base# colMap starts ends stride _) ->
+      case HM.lookup colName colMap of
+        Nothing -> pure (Left (MissingField colName))
+        Just slot -> do
+          let !slotOff = slot * stride
+              !(Mask n activeWs) = bfActive bf
+              !nw = VP.length activeWs
+          mv <- VPM.unsafeNew n
+          let goW !wIdx
+                | wIdx >= nw = Right <$> VP.unsafeFreeze mv
+                | otherwise  =
+                    let !base = wIdx `shiftL` 6
+                        !w0   = VP.unsafeIndex activeWs wIdx
+                        goB !w
+                          | w == 0    = goW (wIdx + 1)
+                          | otherwise = do
+                              let !bit = countTrailingZeros w
+                                  !idx = base + bit
+                                  !off = slotOff + idx
+                                  !(I32# s32#) = VP.unsafeIndex starts off
+                                  !(I32# e32#) = VP.unsafeIndex ends   off
+                              !gid <- internRawAddr# dict base# (int32ToInt# s32#) (int32ToInt# e32#)
+                              VPM.unsafeWrite mv idx gid
+                              goB (w .&. (w - 1))
+                    in goB w0
+          goW 0
     CsvBatchSource opts (CBuf.PaddedBuffer ba (I# rawLen#) _) (CScan.CsvIndex dOffs _ rowEnds _ hasQ) hm rowIdxs ->
       case csvColIndexOf hm colName of
         Left err -> pure (Left err)
