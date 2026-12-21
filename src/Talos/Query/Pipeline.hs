@@ -147,7 +147,7 @@ module Talos.Query.Pipeline
 import Control.Category (Category)
 import qualified Control.Category as Cat
 import Control.Monad.IO.Class (MonadIO, liftIO)
-import Control.Monad.ST (runST)
+import Control.Monad.ST (RealWorld, runST, stToIO)
 import Data.Bits (countTrailingZeros, shiftL, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
@@ -155,6 +155,7 @@ import qualified Data.ByteString.Lazy as LBS
 import qualified Data.ByteString.Short as SBS
 import qualified Data.HashMap.Strict as HM
 import Data.Int (Int64)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Kind (Type)
 import Data.List (sortBy)
 import qualified Data.Map.Strict as M
@@ -170,7 +171,8 @@ import qualified Data.Vector as V
 import qualified Data.Vector.Mutable as VM
 import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Primitive.Mutable as VPM
-import Data.Word (Word64)
+import Data.Word (Word8, Word64)
+import GHC.IO (unsafeDupablePerformIO)
 import GHC.OverloadedLabels (IsLabel(..))
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 import System.IO (Handle)
@@ -186,11 +188,13 @@ import Talos.Query.Expr
   ( ColExprType(..), Expr(..), MaskExpr, directColName
   , evalDouble, evalInt64, evalMask, evalOptDouble, evalOptInt64, evalOptText
   , evalText, exprCols, runBoolOnBoxed, runSingleBatchBoolScan
-  , runSingleBatchPrimScan, runSingleBatchSegBoolScan
+  , runSingleBatchDoubleScan, runSingleBatchPrimScan, runSingleBatchSegBoolScan
   , runSingleBatchSegPrimScan
   )
 import Talos.Query.HashAgg
-  ( assignCsvGroupIds, assignTextGroupIds, dictKeysShort, newRawKeyDict )
+  ( RawKeyDict, assignCsvGroupIds, assignTextGroupIds, dictKeysShort, dictSize
+  , newRawKeyDict
+  )
 import Talos.Query.Join
   ( RefTable(..), applyInnerJoin, applyLeftJoin )
 import Talos.Query.Mask
@@ -284,41 +288,48 @@ instance Semigroup (Stage s s) where
 instance Monoid (Stage s s) where
   mempty = idStage
 
--- | Vectorized per-group accumulator: updates a dense array indexed by 0-based
--- group IDs assigned by 'RawKeyDict' (zero 'T.Text' allocation per row on CSV!).
-data GroupAgg (s :: [Type]) r = forall gacc. GroupAgg
-  !gacc                                                                      -- ^ empty group state
-  !(BatchFrame -> Int -> VP.Vector Int -> Either QueryError (V.Vector gacc)) -- ^ per-batch dense reduction
-  !(gacc -> gacc -> gacc)                                                    -- ^ associative merge across batches/cores
-  !(gacc -> r)                                                               -- ^ finalize
+-- | Vectorized per-group accumulator maintaining persistent worker-local mutable
+-- dense arrays indexed by 0-based group IDs assigned by a persistent 'RawKeyDict'.
+-- Eliminates per-batch vector allocations and per-batch 'HM.HashMap' merges.
+data GroupAgg (s :: [Type]) r = forall mstate gacc. GroupAgg
+  !(IO mstate)                                                                -- ^ allocate worker-local mutable state
+  !(mstate -> Int -> IO ())                                                   -- ^ ensure capacity >= numGroups
+  !(mstate -> BatchFrame -> Int -> VP.Vector Int -> IO (Either QueryError ())) -- ^ in-place batch update
+  !(mstate -> Int -> IO (V.Vector gacc))                                      -- ^ snapshot once at end of slice
+  !(gacc -> gacc -> gacc)                                                     -- ^ associative merge across workers
+  !(gacc -> r)                                                                -- ^ finalize
 
 instance Functor (GroupAgg s) where
   {-# INLINE fmap #-}
-  fmap f (GroupAgg z bRed merge done) = GroupAgg z bRed merge (f . done)
+  fmap f (GroupAgg mk ens step snap merge done) = GroupAgg mk ens step snap merge (f . done)
 
 instance Applicative (GroupAgg s) where
   {-# INLINE pure #-}
-  pure r = GroupAgg () (\_ k _ -> Right (V.replicate k ())) (\() () -> ()) (\() -> r)
+  pure r = GroupAgg (pure ()) (\() _ -> pure ()) (\() _ _ _ -> pure (Right ())) (\() k -> pure (V.replicate k ())) (\() () -> ()) (\() -> r)
   {-# INLINE (<*>) #-}
-  GroupAgg zf redF mergeF doneF <*> GroupAgg za redA mergeA doneA =
-    GroupAgg (zf, za)
-      (\bf k gids -> do
-         vf <- redF bf k gids
-         va <- redA bf k gids
-         Right (V.zip vf va))
+  GroupAgg mkF ensF stepF snapF mergeF doneF <*> GroupAgg mkA ensA stepA snapA mergeA doneA =
+    GroupAgg
+      ((,) <$> mkF <*> mkA)
+      (\(!msF, !msA) k -> ensF msF k >> ensA msA k)
+      (\(!msF, !msA) bf k gids -> do
+         rF <- stepF msF bf k gids
+         case rF of
+           Left err -> pure (Left err)
+           Right () -> stepA msA bf k gids)
+      (\(!msF, !msA) k -> V.zip <$> snapF msF k <*> snapA msA k)
       (\(!f1, !a1) (!f2, !a2) -> (mergeF f1 f2, mergeA a1 a2))
       (\(!f, !a) -> doneF f (doneA a))
 
 -- | Restrict a 'GroupAgg' to rows matching a 'MaskExpr'.
 onGroupAgg :: MaskExpr s -> GroupAgg s r -> GroupAgg s r
-onGroupAgg me (GroupAgg z red merge done) =
-  GroupAgg z
-    (\bf k gids -> do
-       m <- evalMask me bf
-       if maskNone m
-         then Right (V.replicate k z)
-         else red (bf { bfActive = m }) k gids)
-    merge done
+onGroupAgg me (GroupAgg mk ens step snap merge done) =
+  GroupAgg mk ens
+    (\ms bf k gids -> case evalMask me bf of
+       Left err -> pure (Left err)
+       Right m
+         | maskNone m -> pure (Right ())
+         | otherwise  -> step ms (bf { bfActive = m }) k gids)
+    snap merge done
 
 -- | A unified single-pass streaming terminal consumer with:
 --
@@ -532,7 +543,7 @@ infixl 1 |>
 
 -- | Filter rows by a vectorized bitmask predicate ('MaskExpr').
 keep :: MaskExpr s -> Stage s s
-keep me = Stage (StageMeta ParallelSafe (NeedCols (exprCols me))) () $ \() bf ->
+keep me = Stage (StageMeta ParallelFilter (NeedCols (exprCols me))) () $ \() bf ->
   if maskNone (bfActive bf)
     then Right ((), bf, Continue)
     else case me of
@@ -642,22 +653,27 @@ with = (≔)
 mask :: KnownSymbol name => Label name -> MaskExpr s -> Stage s (ExtendSchema name Bool s)
 mask lbl me = bindExprStage (labelText lbl) me
 
+scanParOf :: Maybe Int -> Parallelism
+scanParOf Nothing  = SequentialOnly
+scanParOf (Just 0) = ParallelSafe
+scanParOf (Just k) = ParallelLookbehind k
+
 instance BindColVal Double where
   bindExprStage name expr =
     let !req = NeedCols (exprCols expr)
     in case expr of
-      EScan tag src (StatefulScan s0 step) ->
-        Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
-          (st', v) <- runSingleBatchPrimScan tag src st step bf 0.0
+      EScan tag src (StatefulScan lb s0 step bk) ->
+        Stage (StageMeta (scanParOf lb) req) s0 $ \st bf -> do
+          (st', v) <- runSingleBatchDoubleScan tag src st step bk bf
           Right (st', bf { bfDerived = HM.insert name (ColDouble v) (bfDerived bf) }, Continue)
-      EScanSeg tag me src (StatefulScan s0 step) ->
+      EScanSeg tag me src (StatefulScan _ s0 step _) ->
         Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
           bMask <- evalMask me bf
           (st', v) <- runSingleBatchSegPrimScan tag bMask src st step bf 0.0
           Right (st', bf { bfDerived = HM.insert name (ColDouble v) (bfDerived bf) }, Continue)
-      EScanRst tag kExpr src (StatefulScan s0 stepS) ->
+      EScanRst tag kExpr src (StatefulScan _ s0 stepS _) ->
         case changed of
-          StatefulScan c0 stepC ->
+          StatefulScan _ c0 stepC _ ->
             Stage (StageMeta SequentialOnly req) (c0, s0) $ \(!stC, !stS) bf -> do
               kv <- evalText kExpr bf
               let (!stC', !bMask) = runBoolOnBoxed (bfActive bf) kv stC stepC
@@ -672,18 +688,18 @@ instance BindColVal Int64 where
   bindExprStage name expr =
     let !req = NeedCols (exprCols expr)
     in case expr of
-      EScan tag src (StatefulScan s0 step) ->
-        Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
+      EScan tag src (StatefulScan lb s0 step _) ->
+        Stage (StageMeta (scanParOf lb) req) s0 $ \st bf -> do
           (st', v) <- runSingleBatchPrimScan tag src st step bf 0
           Right (st', bf { bfDerived = HM.insert name (ColInt64 v) (bfDerived bf) }, Continue)
-      EScanSeg tag me src (StatefulScan s0 step) ->
+      EScanSeg tag me src (StatefulScan _ s0 step _) ->
         Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
           bMask <- evalMask me bf
           (st', v) <- runSingleBatchSegPrimScan tag bMask src st step bf 0
           Right (st', bf { bfDerived = HM.insert name (ColInt64 v) (bfDerived bf) }, Continue)
-      EScanRst tag kExpr src (StatefulScan s0 stepS) ->
+      EScanRst tag kExpr src (StatefulScan _ s0 stepS _) ->
         case changed of
-          StatefulScan c0 stepC ->
+          StatefulScan _ c0 stepC _ ->
             Stage (StageMeta SequentialOnly req) (c0, s0) $ \(!stC, !stS) bf -> do
               kv <- evalText kExpr bf
               let (!stC', !bMask) = runBoolOnBoxed (bfActive bf) kv stC stepC
@@ -703,18 +719,18 @@ instance BindColVal Bool where
   bindExprStage name expr =
     let !req = NeedCols (exprCols expr)
     in case expr of
-      EScan tag src (StatefulScan s0 step) ->
-        Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
+      EScan tag src (StatefulScan lb s0 step _) ->
+        Stage (StageMeta (scanParOf lb) req) s0 $ \st bf -> do
           (st', m) <- runSingleBatchBoolScan tag src st step bf
           Right (st', bf { bfDerived = HM.insert name (ColBool m) (bfDerived bf) }, Continue)
-      EScanSeg tag me src (StatefulScan s0 step) ->
+      EScanSeg tag me src (StatefulScan _ s0 step _) ->
         Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
           bMask <- evalMask me bf
           (st', m) <- runSingleBatchSegBoolScan tag bMask src st step bf
           Right (st', bf { bfDerived = HM.insert name (ColBool m) (bfDerived bf) }, Continue)
-      EScanRst tag kExpr src (StatefulScan s0 stepS) ->
+      EScanRst tag kExpr src (StatefulScan _ s0 stepS _) ->
         case changed of
-          StatefulScan c0 stepC ->
+          StatefulScan _ c0 stepC _ ->
             Stage (StageMeta SequentialOnly req) (c0, s0) $ \(!stC, !stS) bf -> do
               kv <- evalText kExpr bf
               let (!stC', !bMask) = runBoolOnBoxed (bfActive bf) kv stC stepC
@@ -941,7 +957,7 @@ enrich
 enrich lbl rt =
   let !kName  = labelText lbl
       !colMap = [(c, c) | c <- rtNames rt]
-  in Stage (StageMeta ParallelSafe (NeedCols [kName])) () $ \() bf -> do
+  in Stage (StageMeta ParallelFilter (NeedCols [kName])) () $ \() bf -> do
        bf' <- applyInnerJoin rt kName colMap bf
        Right ((), bf', Continue)
 
@@ -996,7 +1012,7 @@ enrichWith
   => Label key -> RefTable key right -> Pick right picked -> Stage s (AppendSchema picked s)
 enrichWith lbl rt (Pick colMap) =
   let !kName = labelText lbl
-  in Stage (StageMeta ParallelSafe (NeedCols [kName])) () $ \() bf -> do
+  in Stage (StageMeta ParallelFilter (NeedCols [kName])) () $ \() bf -> do
        bf' <- applyInnerJoin rt kName colMap bf
        Right ((), bf', Continue)
 
@@ -1301,36 +1317,97 @@ compressDouble me expr = me ↓ vectorDouble expr
 -- 'GroupAgg' kernel whenever available, falling back to per-group bitmask
 -- slicing for nested @by@ or custom sinks.
 by :: Expr s T.Text -> Sink s r -> Sink s (M.Map T.Text r)
-by keyExpr sink = M.fromList . HM.toList <$> byHash keyExpr sink
+by = byWithFinalizer
+  (\fn -> HM.foldlWithKey' (\m k v -> M.insert (TE.decodeUtf8 (SBS.fromShort k)) (fn v) m) M.empty)
+  (\fn ks vs numG ->
+     let go !m !i
+           | i >= numG = m
+           | otherwise =
+               let !kTxt = TE.decodeUtf8 (SBS.fromShort (V.unsafeIndex ks i))
+                   !val  = fn (V.unsafeIndex vs i)
+               in go (M.insert kTxt val m) (i + 1)
+     in go M.empty 0)
 
 -- | Single-pass vectorized raw-byte hash @GROUP BY@ into a 'HM.HashMap'.
 byHash :: Expr s T.Text -> Sink s r -> Sink s (HM.HashMap T.Text r)
-byHash keyExpr (Sink a0 stepS mergeS doneS mGA skCols) =
+byHash = byWithFinalizer
+  (\fn -> HM.foldlWithKey' (\m k v -> HM.insert (TE.decodeUtf8 (SBS.fromShort k)) (fn v) m) HM.empty)
+  (\fn ks vs numG ->
+     let go !m !i
+           | i >= numG = m
+           | otherwise =
+               let !kTxt = TE.decodeUtf8 (SBS.fromShort (V.unsafeIndex ks i))
+                   !val  = fn (V.unsafeIndex vs i)
+               in go (HM.insert kTxt val m) (i + 1)
+     in go HM.empty 0)
+
+data ByFastState mstate gacc
+  = ByEmpty
+  | ByLive !(RawKeyDict RealWorld) !mstate
+  | ByMerged !(HM.HashMap SBS.ShortByteString gacc)
+
+byWithFinalizer
+  :: Monoid out
+  => (forall x. (x -> r) -> HM.HashMap SBS.ShortByteString x -> out)
+  -> (forall x. (x -> r) -> V.Vector SBS.ShortByteString -> V.Vector x -> Int -> out)
+  -> Expr s T.Text
+  -> Sink s r
+  -> Sink s out
+byWithFinalizer finalizeMap finalizeLive keyExpr (Sink a0 stepS mergeS doneS mGA skCols) =
   let !allCols = NeedCols (exprCols keyExpr) <> skCols
-      finalizeMap fn = HM.foldlWithKey' (\m k v -> HM.insert (TE.decodeUtf8 (SBS.fromShort k)) (fn v) m) HM.empty
   in case mGA of
-    Just (GroupAgg _ batchReduce mergeG doneG) ->
-      Sink HM.empty stepBatch (HM.unionWith mergeG) (finalizeMap doneG) Nothing allCols
+    Just (GroupAgg mkState ensState stepState snapState mergeG doneG) ->
+      Sink ByEmpty stepBatch mergeBy doneBy Nothing allCols
       where
-        stepBatch !accMap bf
-          | maskNone (bfActive bf) = Right accMap
-          | otherwise = do
-              (keysVec, gidsVec) <- computeBatchGroupsShort keyExpr bf
-              let !numG = V.length keysVec
-              if numG == 0
-                then Right accMap
-                else do
-                  let !bfM = case bfMemo bf of
-                               Just _  -> bf
-                               Nothing -> attachBatchMemo bf
-                  perGroup <- batchReduce bfM numG gidsVec
-                  let mergeInto !m !i
-                        | i >= numG = m
-                        | otherwise =
-                            let !k = V.unsafeIndex keysVec i
-                                !g = V.unsafeIndex perGroup i
-                            in mergeInto (HM.insertWith (flip mergeG) k g m) (i + 1)
-                  Right (mergeInto accMap 0)
+        stepBatch !st bf
+          | maskNone (bfActive bf) = Right st
+          | otherwise = unsafeDupablePerformIO $ do
+              (!dict, !ms) <- case st of
+                ByLive d m -> pure (d, m)
+                ByEmpty    -> (,) <$> stToIO (newRawKeyDict 64) <*> mkState
+                ByMerged _ -> error "byHash: stepBatch called after merge"
+              eGids <- assignGroupIdsIO dict keyExpr bf
+              case eGids of
+                Left err -> pure (Left err)
+                Right gidsVec -> do
+                  !numG <- stToIO (dictSize dict)
+                  if numG == 0
+                    then pure (Right (ByLive dict ms))
+                    else do
+                      ensState ms numG
+                      let !bfM = case bfMemo bf of
+                                   Just _  -> bf
+                                   Nothing -> attachBatchMemo bf
+                      eRes <- stepState ms bfM numG gidsVec
+                      pure $ case eRes of
+                        Left err -> Left err
+                        Right () -> Right (ByLive dict ms)
+
+        foldLiveInto f dict ms !accMap = unsafeDupablePerformIO $ do
+          !numG <- stToIO (dictSize dict)
+          ks <- stToIO (dictKeysShort dict)
+          vs <- snapState ms numG
+          let go !m !i
+                | i >= numG = m
+                | otherwise = go (HM.insertWith f (V.unsafeIndex ks i) (V.unsafeIndex vs i) m) (i + 1)
+          pure (go accMap 0)
+
+        mergeBy ByEmpty b = b
+        mergeBy a ByEmpty = a
+        mergeBy (ByMerged mA) (ByMerged mB) = ByMerged (HM.unionWith mergeG mA mB)
+        mergeBy (ByMerged mA) (ByLive dB mB) = ByMerged (foldLiveInto (flip mergeG) dB mB mA)
+        mergeBy (ByLive dA mA) (ByMerged mB) = ByMerged (foldLiveInto mergeG dA mA mB)
+        mergeBy (ByLive dA mA) (ByLive dB mB) =
+          let !mapA = foldLiveInto (flip mergeG) dA mA HM.empty
+          in ByMerged (foldLiveInto (flip mergeG) dB mB mapA)
+
+        doneBy ByEmpty      = mempty
+        doneBy (ByMerged m) = finalizeMap doneG m
+        doneBy (ByLive dict ms) = unsafeDupablePerformIO $ do
+          !numG <- stToIO (dictSize dict)
+          ks <- stToIO (dictKeysShort dict)
+          vs <- snapState ms numG
+          pure (finalizeLive doneG ks vs numG)
     Nothing ->
       Sink HM.empty stepFallback (HM.unionWith mergeS) (finalizeMap doneS) Nothing allCols
       where
@@ -1352,6 +1429,22 @@ byHash keyExpr (Sink a0 stepS mergeS doneS mGA skCols) =
                             !cur' <- stepS cur (bf { bfActive = gm })
                             go (HM.insert k cur' m) (i + 1)
                   in go accMap 0
+
+assignGroupIdsIO
+  :: RawKeyDict RealWorld
+  -> Expr s T.Text
+  -> BatchFrame
+  -> IO (Either QueryError (VP.Vector Int))
+assignGroupIdsIO dict keyExpr bf = case (keyExpr, bfSource bf) of
+  (EColText name, CsvProjSource{})
+    | null (bfJsonPrefix bf) && not (HM.member name (bfDerived bf)) ->
+        stToIO (assignCsvGroupIds dict name bf)
+  (EColText name, CsvBatchSource{})
+    | null (bfJsonPrefix bf) && not (HM.member name (bfDerived bf)) ->
+        stToIO (assignCsvGroupIds dict name bf)
+  _ -> case evalText keyExpr bf of
+    Left err -> pure (Left err)
+    Right tv -> Right <$> stToIO (assignTextGroupIds dict (bfActive bf) tv)
 
 splitGroupMasks :: Mask -> Int -> VP.Vector Int -> V.Vector Mask
 splitGroupMasks (Mask n activeWs) numG gids = runST $ do
@@ -1409,16 +1502,66 @@ computeBatchGroupsShort keyExpr bf = case (keyExpr, bfSource bf) of
 countBy :: Expr s T.Text -> Sink s (M.Map T.Text Int)
 countBy keyExpr = by keyExpr count
 
--- Built-in vectorized GroupAgg kernels
+-- Built-in persistent vectorized GroupAgg kernels
+
+data GrowPrim a = GrowPrim !(IORef (VPM.IOVector a)) !a
+
+newGrowPrim :: VP.Prim a => a -> IO (GrowPrim a)
+newGrowPrim def = do
+  mv <- VPM.replicate 64 def
+  ref <- newIORef mv
+  pure (GrowPrim ref def)
+
+{-# INLINE ensureGrowPrim #-}
+ensureGrowPrim :: VP.Prim a => GrowPrim a -> Int -> IO ()
+ensureGrowPrim (GrowPrim ref def) !needed = do
+  mv <- readIORef ref
+  let !cap = VPM.length mv
+  if needed <= cap
+    then pure ()
+    else do
+      let growCap !c | c >= needed = c
+                     | otherwise   = growCap (c * 2)
+          !newCap = growCap (max 64 cap)
+      mv' <- VPM.unsafeNew newCap
+      VPM.unsafeCopy (VPM.unsafeSlice 0 cap mv') mv
+      VPM.set (VPM.unsafeSlice cap (newCap - cap) mv') def
+      writeIORef ref mv'
+
+data GrowBoxed a = GrowBoxed !(IORef (VM.IOVector a)) a
+
+newGrowBoxed :: a -> IO (GrowBoxed a)
+newGrowBoxed def = do
+  mv <- VM.replicate 64 def
+  ref <- newIORef mv
+  pure (GrowBoxed ref def)
+
+{-# INLINE ensureGrowBoxed #-}
+ensureGrowBoxed :: GrowBoxed a -> Int -> IO ()
+ensureGrowBoxed (GrowBoxed ref def) !needed = do
+  mv <- readIORef ref
+  let !cap = VM.length mv
+  if needed <= cap
+    then pure ()
+    else do
+      let growCap !c | c >= needed = c
+                     | otherwise   = growCap (c * 2)
+          !newCap = growCap (max 64 cap)
+      mv' <- VM.unsafeNew newCap
+      VM.unsafeCopy (VM.unsafeSlice 0 cap mv') mv
+      VM.set (VM.unsafeSlice cap (newCap - cap) mv') def
+      writeIORef ref mv'
 
 gCount :: GroupAgg s Int
-gCount = GroupAgg 0
-  (\bf k gids -> Right $ runST $ do
-     mv <- VPM.replicate k (0 :: Int)
+gCount = GroupAgg
+  (newGrowPrim (0 :: Int))
+  ensureGrowPrim
+  (\(GrowPrim ref _) bf _ gids -> do
+     mv <- readIORef ref
      let !(Mask _ ws) = bfActive bf
          !nw = VP.length ws
          goW !wIdx
-           | wIdx >= nw = V.generateM k (VPM.unsafeRead mv)
+           | wIdx >= nw = pure (Right ())
            | otherwise  =
                let !base = wIdx `shiftL` 6
                    !w0   = VP.unsafeIndex ws wIdx
@@ -1432,17 +1575,22 @@ gCount = GroupAgg 0
                          goB (w .&. (w - 1))
                in goB w0
      goW 0)
+  (\(GrowPrim ref _) k -> do
+     mv <- readIORef ref
+     V.generateM k (VPM.unsafeRead mv))
   (+) id
 
 gCountWhere :: MaskExpr s -> GroupAgg s Int
-gCountWhere me = GroupAgg 0
-  (\bf k gids -> do
-     Mask _ ws <- evalMask me bf
-     Right $ runST $ do
-       mv <- VPM.replicate k (0 :: Int)
+gCountWhere me = GroupAgg
+  (newGrowPrim (0 :: Int))
+  ensureGrowPrim
+  (\(GrowPrim ref _) bf _ gids -> case evalMask me bf of
+     Left err -> pure (Left err)
+     Right (Mask _ ws) -> do
+       mv <- readIORef ref
        let !nw = VP.length ws
            goW !wIdx
-             | wIdx >= nw = V.generateM k (VPM.unsafeRead mv)
+             | wIdx >= nw = pure (Right ())
              | otherwise  =
                  let !base = wIdx `shiftL` 6
                      !w0   = VP.unsafeIndex ws wIdx
@@ -1456,18 +1604,23 @@ gCountWhere me = GroupAgg 0
                            goB (w .&. (w - 1))
                  in goB w0
        goW 0)
+  (\(GrowPrim ref _) k -> do
+     mv <- readIORef ref
+     V.generateM k (VPM.unsafeRead mv))
   (+) id
 
 gSum :: Expr s Double -> GroupAgg s Double
-gSum expr = GroupAgg 0.0
-  (\bf k gids -> do
-     vals <- evalDouble expr bf
-     Right $ runST $ do
-       mv <- VPM.replicate k (0.0 :: Double)
+gSum expr = GroupAgg
+  (newGrowPrim (0.0 :: Double))
+  ensureGrowPrim
+  (\(GrowPrim ref _) bf _ gids -> case evalDouble expr bf of
+     Left err -> pure (Left err)
+     Right vals -> do
+       mv <- readIORef ref
        let !(Mask _ ws) = bfActive bf
            !nw = VP.length ws
            goW !wIdx
-             | wIdx >= nw = V.generateM k (VPM.unsafeRead mv)
+             | wIdx >= nw = pure (Right ())
              | otherwise  =
                  let !base = wIdx `shiftL` 6
                      !w0   = VP.unsafeIndex ws wIdx
@@ -1482,18 +1635,23 @@ gSum expr = GroupAgg 0.0
                            goB (w .&. (w - 1))
                  in goB w0
        goW 0)
+  (\(GrowPrim ref _) k -> do
+     mv <- readIORef ref
+     V.generateM k (VPM.unsafeRead mv))
   (+) id
 
 gSumInt64 :: Expr s Int64 -> GroupAgg s Int64
-gSumInt64 expr = GroupAgg (0 :: Int64)
-  (\bf k gids -> do
-     vals <- evalInt64 expr bf
-     Right $ runST $ do
-       mv <- VPM.replicate k (0 :: Int64)
+gSumInt64 expr = GroupAgg
+  (newGrowPrim (0 :: Int64))
+  ensureGrowPrim
+  (\(GrowPrim ref _) bf _ gids -> case evalInt64 expr bf of
+     Left err -> pure (Left err)
+     Right vals -> do
+       mv <- readIORef ref
        let !(Mask _ ws) = bfActive bf
            !nw = VP.length ws
            goW !wIdx
-             | wIdx >= nw = V.generateM k (VPM.unsafeRead mv)
+             | wIdx >= nw = pure (Right ())
              | otherwise  =
                  let !base = wIdx `shiftL` 6
                      !w0   = VP.unsafeIndex ws wIdx
@@ -1508,20 +1666,25 @@ gSumInt64 expr = GroupAgg (0 :: Int64)
                            goB (w .&. (w - 1))
                  in goB w0
        goW 0)
+  (\(GrowPrim ref _) k -> do
+     mv <- readIORef ref
+     V.generateM k (VPM.unsafeRead mv))
   (+) id
 
 gVariance :: Expr s Double -> GroupAgg s (Maybe Double)
-gVariance expr = GroupAgg (0 :: Int, 0.0 :: Double, 0.0 :: Double)
-  (\bf k gids -> do
-     vals <- evalDouble expr bf
-     Right $ runST $ do
-       mN  <- VPM.replicate k (0 :: Int)
-       mMu <- VPM.replicate k (0.0 :: Double)
-       mM2 <- VPM.replicate k (0.0 :: Double)
+gVariance expr = GroupAgg
+  ((,,) <$> newGrowPrim (0 :: Int) <*> newGrowPrim (0.0 :: Double) <*> newGrowPrim (0.0 :: Double))
+  (\(gN, gMu, gM2) k -> ensureGrowPrim gN k >> ensureGrowPrim gMu k >> ensureGrowPrim gM2 k)
+  (\(GrowPrim rN _, GrowPrim rMu _, GrowPrim rM2 _) bf _ gids -> case evalDouble expr bf of
+     Left err -> pure (Left err)
+     Right vals -> do
+       mN  <- readIORef rN
+       mMu <- readIORef rMu
+       mM2 <- readIORef rM2
        let !(Mask _ ws) = bfActive bf
            !nw = VP.length ws
            goW !wIdx
-             | wIdx >= nw = V.generateM k (\i -> (,,) <$> VPM.unsafeRead mN i <*> VPM.unsafeRead mMu i <*> VPM.unsafeRead mM2 i)
+             | wIdx >= nw = pure (Right ())
              | otherwise  =
                  let !base = wIdx `shiftL` 6
                      !w0   = VP.unsafeIndex ws wIdx
@@ -1546,52 +1709,67 @@ gVariance expr = GroupAgg (0 :: Int, 0.0 :: Double, 0.0 :: Double)
                            goB (w .&. (w - 1))
                  in goB w0
        goW 0)
+  (\(GrowPrim rN _, GrowPrim rMu _, GrowPrim rM2 _) k -> do
+     mN  <- readIORef rN
+     mMu <- readIORef rMu
+     mM2 <- readIORef rM2
+     V.generateM k (\i -> (,,) <$> VPM.unsafeRead mN i <*> VPM.unsafeRead mMu i <*> VPM.unsafeRead mM2 i))
   mergeWelford
   (\(n, _, m2) -> if n < 2 then Nothing else Just (m2 / fromIntegral (n - 1)))
 
 gVwap :: Expr s Double -> Expr s Int64 -> GroupAgg s (Maybe Double)
-gVwap pxExpr qtyExpr = GroupAgg (0.0 :: Double, 0 :: Int64)
-  (\bf k gids -> do
-     pxs  <- evalDouble pxExpr bf
-     qtys <- evalInt64 qtyExpr bf
-     Right $ runST $ do
-       mNum <- VPM.replicate k (0.0 :: Double)
-       mDen <- VPM.replicate k (0 :: Int64)
-       let !(Mask _ ws) = bfActive bf
-           !nw = VP.length ws
-           goW !wIdx
-             | wIdx >= nw = V.generateM k (\i -> (,) <$> VPM.unsafeRead mNum i <*> VPM.unsafeRead mDen i)
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     goB !w
-                       | w == 0    = goW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !idx = base + bit
-                               !gid = VP.unsafeIndex gids idx
-                               !p   = VP.unsafeIndex pxs idx
-                               !q   = VP.unsafeIndex qtys idx
-                           !cn <- VPM.unsafeRead mNum gid
-                           !cd <- VPM.unsafeRead mDen gid
-                           VPM.unsafeWrite mNum gid (cn + p * fromIntegral q)
-                           VPM.unsafeWrite mDen gid (cd + q)
-                           goB (w .&. (w - 1))
-                 in goB w0
-       goW 0)
+gVwap pxExpr qtyExpr = GroupAgg
+  ((,) <$> newGrowPrim (0.0 :: Double) <*> newGrowPrim (0 :: Int64))
+  (\(gNum, gDen) k -> ensureGrowPrim gNum k >> ensureGrowPrim gDen k)
+  (\(GrowPrim rNum _, GrowPrim rDen _) bf _ gids ->
+     case (evalDouble pxExpr bf, evalInt64 qtyExpr bf) of
+       (Left err, _) -> pure (Left err)
+       (_, Left err) -> pure (Left err)
+       (Right pxs, Right qtys) -> do
+         mNum <- readIORef rNum
+         mDen <- readIORef rDen
+         let !(Mask _ ws) = bfActive bf
+             !nw = VP.length ws
+             goW !wIdx
+               | wIdx >= nw = pure (Right ())
+               | otherwise  =
+                   let !base = wIdx `shiftL` 6
+                       !w0   = VP.unsafeIndex ws wIdx
+                       goB !w
+                         | w == 0    = goW (wIdx + 1)
+                         | otherwise = do
+                             let !bit = countTrailingZeros w
+                                 !idx = base + bit
+                                 !gid = VP.unsafeIndex gids idx
+                                 !p   = VP.unsafeIndex pxs idx
+                                 !q   = VP.unsafeIndex qtys idx
+                             !cn <- VPM.unsafeRead mNum gid
+                             !cd <- VPM.unsafeRead mDen gid
+                             VPM.unsafeWrite mNum gid (cn + p * fromIntegral q)
+                             VPM.unsafeWrite mDen gid (cd + q)
+                             goB (w .&. (w - 1))
+                   in goB w0
+         goW 0)
+  (\(GrowPrim rNum _, GrowPrim rDen _) k -> do
+     mNum <- readIORef rNum
+     mDen <- readIORef rDen
+     V.generateM k (\i -> (,) <$> VPM.unsafeRead mNum i <*> VPM.unsafeRead mDen i))
   (\(!n1, !d1) (!n2, !d2) -> (n1 + n2, d1 + d2))
   (\(num, den) -> if den == 0 then Nothing else Just (num / fromIntegral den))
 
 gMin :: Expr s Double -> GroupAgg s (Maybe Double)
-gMin expr = GroupAgg Nothing
-  (\bf k gids -> do
-     vals <- evalDouble expr bf
-     Right $ runST $ do
-       mv <- VM.replicate k (Nothing :: Maybe Double)
+gMin expr = GroupAgg
+  ((,) <$> newGrowPrim (0 :: Word8) <*> newGrowPrim (0.0 :: Double))
+  (\(gHas, gVal) k -> ensureGrowPrim gHas k >> ensureGrowPrim gVal k)
+  (\(GrowPrim rHas _, GrowPrim rVal _) bf _ gids -> case evalDouble expr bf of
+     Left err -> pure (Left err)
+     Right vals -> do
+       mHas <- readIORef rHas
+       mVal <- readIORef rVal
        let !(Mask _ ws) = bfActive bf
            !nw = VP.length ws
            goW !wIdx
-             | wIdx >= nw = V.unsafeFreeze mv
+             | wIdx >= nw = pure (Right ())
              | otherwise  =
                  let !base = wIdx `shiftL` 6
                      !w0   = VP.unsafeIndex ws wIdx
@@ -1602,24 +1780,37 @@ gMin expr = GroupAgg Nothing
                                !idx = base + bit
                                !gid = VP.unsafeIndex gids idx
                                !x   = VP.unsafeIndex vals idx
-                           cur <- VM.unsafeRead mv gid
-                           VM.unsafeWrite mv gid (Just (maybe x (min x) cur))
+                           !h <- VPM.unsafeRead mHas gid
+                           if h == 0
+                             then VPM.unsafeWrite mHas gid 1 >> VPM.unsafeWrite mVal gid x
+                             else do
+                               !cur <- VPM.unsafeRead mVal gid
+                               if x < cur then VPM.unsafeWrite mVal gid x else pure ()
                            goB (w .&. (w - 1))
                  in goB w0
        goW 0)
+  (\(GrowPrim rHas _, GrowPrim rVal _) k -> do
+     mHas <- readIORef rHas
+     mVal <- readIORef rVal
+     V.generateM k $ \i -> do
+       !h <- VPM.unsafeRead mHas i
+       if h == 0 then pure Nothing else Just <$> VPM.unsafeRead mVal i)
   (\a b -> case (a, b) of (Nothing, y) -> y; (x, Nothing) -> x; (Just x, Just y) -> Just (min x y))
   id
 
 gMax :: Expr s Double -> GroupAgg s (Maybe Double)
-gMax expr = GroupAgg Nothing
-  (\bf k gids -> do
-     vals <- evalDouble expr bf
-     Right $ runST $ do
-       mv <- VM.replicate k (Nothing :: Maybe Double)
+gMax expr = GroupAgg
+  ((,) <$> newGrowPrim (0 :: Word8) <*> newGrowPrim (0.0 :: Double))
+  (\(gHas, gVal) k -> ensureGrowPrim gHas k >> ensureGrowPrim gVal k)
+  (\(GrowPrim rHas _, GrowPrim rVal _) bf _ gids -> case evalDouble expr bf of
+     Left err -> pure (Left err)
+     Right vals -> do
+       mHas <- readIORef rHas
+       mVal <- readIORef rVal
        let !(Mask _ ws) = bfActive bf
            !nw = VP.length ws
            goW !wIdx
-             | wIdx >= nw = V.unsafeFreeze mv
+             | wIdx >= nw = pure (Right ())
              | otherwise  =
                  let !base = wIdx `shiftL` 6
                      !w0   = VP.unsafeIndex ws wIdx
@@ -1630,27 +1821,39 @@ gMax expr = GroupAgg Nothing
                                !idx = base + bit
                                !gid = VP.unsafeIndex gids idx
                                !x   = VP.unsafeIndex vals idx
-                           cur <- VM.unsafeRead mv gid
-                           VM.unsafeWrite mv gid (Just (maybe x (max x) cur))
+                           !h <- VPM.unsafeRead mHas gid
+                           if h == 0
+                             then VPM.unsafeWrite mHas gid 1 >> VPM.unsafeWrite mVal gid x
+                             else do
+                               !cur <- VPM.unsafeRead mVal gid
+                               if x > cur then VPM.unsafeWrite mVal gid x else pure ()
                            goB (w .&. (w - 1))
                  in goB w0
        goW 0)
+  (\(GrowPrim rHas _, GrowPrim rVal _) k -> do
+     mHas <- readIORef rHas
+     mVal <- readIORef rVal
+     V.generateM k $ \i -> do
+       !h <- VPM.unsafeRead mHas i
+       if h == 0 then pure Nothing else Just <$> VPM.unsafeRead mVal i)
   (\a b -> case (a, b) of (Nothing, y) -> y; (x, Nothing) -> x; (Just x, Just y) -> Just (max x y))
   id
 
 gTopK :: Int -> Expr s Double -> GroupAgg s [Double]
-gTopK topN expr = GroupAgg []
-  (\bf numG gids ->
+gTopK topN expr = GroupAgg
+  (newGrowBoxed ([] :: [Double]))
+  ensureGrowBoxed
+  (\(GrowBoxed ref _) bf _ gids ->
      if topN <= 0
-       then Right (V.replicate numG [])
-       else do
-         vals <- evalDouble expr bf
-         Right $ runST $ do
-           mv <- VM.replicate numG ([] :: [Double])
+       then pure (Right ())
+       else case evalDouble expr bf of
+         Left err -> pure (Left err)
+         Right vals -> do
+           mv <- readIORef ref
            let !(Mask _ ws) = bfActive bf
                !nw = VP.length ws
                goW !wIdx
-                 | wIdx >= nw = V.unsafeFreeze mv
+                 | wIdx >= nw = pure (Right ())
                  | otherwise  =
                      let !base = wIdx `shiftL` 6
                          !w0   = VP.unsafeIndex ws wIdx
@@ -1666,19 +1869,25 @@ gTopK topN expr = GroupAgg []
                                goB (w .&. (w - 1))
                      in goB w0
            goW 0)
+  (\(GrowBoxed ref _) k -> do
+     mv <- readIORef ref
+     V.generateM k (VM.unsafeRead mv))
   (mergeTopK topN)
   id
 
 gFirstDouble :: Expr s Double -> GroupAgg s (Maybe Double)
-gFirstDouble expr = GroupAgg Nothing
-  (\bf numG gids -> do
-     vals <- evalDouble expr bf
-     Right $ runST $ do
-       mv <- VM.replicate numG (Nothing :: Maybe Double)
+gFirstDouble expr = GroupAgg
+  ((,) <$> newGrowPrim (0 :: Word8) <*> newGrowPrim (0.0 :: Double))
+  (\(gHas, gVal) k -> ensureGrowPrim gHas k >> ensureGrowPrim gVal k)
+  (\(GrowPrim rHas _, GrowPrim rVal _) bf _ gids -> case evalDouble expr bf of
+     Left err -> pure (Left err)
+     Right vals -> do
+       mHas <- readIORef rHas
+       mVal <- readIORef rVal
        let !(Mask _ ws) = bfActive bf
            !nw = VP.length ws
            goW !wIdx
-             | wIdx >= nw = V.unsafeFreeze mv
+             | wIdx >= nw = pure (Right ())
              | otherwise  =
                  let !base = wIdx `shiftL` 6
                      !w0   = VP.unsafeIndex ws wIdx
@@ -1688,27 +1897,35 @@ gFirstDouble expr = GroupAgg Nothing
                            let !bit = countTrailingZeros w
                                !idx = base + bit
                                !gid = VP.unsafeIndex gids idx
-                           cur <- VM.unsafeRead mv gid
-                           case cur of
-                             Just _  -> goB (w .&. (w - 1))
-                             Nothing -> do
-                               VM.unsafeWrite mv gid (Just (VP.unsafeIndex vals idx))
-                               goB (w .&. (w - 1))
+                           !h <- VPM.unsafeRead mHas gid
+                           if h == 0
+                             then VPM.unsafeWrite mHas gid 1 >> VPM.unsafeWrite mVal gid (VP.unsafeIndex vals idx)
+                             else pure ()
+                           goB (w .&. (w - 1))
                  in goB w0
        goW 0)
+  (\(GrowPrim rHas _, GrowPrim rVal _) k -> do
+     mHas <- readIORef rHas
+     mVal <- readIORef rVal
+     V.generateM k $ \i -> do
+       !h <- VPM.unsafeRead mHas i
+       if h == 0 then pure Nothing else Just <$> VPM.unsafeRead mVal i)
   (\a b -> case a of Just _ -> a; Nothing -> b)
   id
 
 gFirstInt64 :: Expr s Int64 -> GroupAgg s (Maybe Int64)
-gFirstInt64 expr = GroupAgg Nothing
-  (\bf numG gids -> do
-     vals <- evalInt64 expr bf
-     Right $ runST $ do
-       mv <- VM.replicate numG (Nothing :: Maybe Int64)
+gFirstInt64 expr = GroupAgg
+  ((,) <$> newGrowPrim (0 :: Word8) <*> newGrowPrim (0 :: Int64))
+  (\(gHas, gVal) k -> ensureGrowPrim gHas k >> ensureGrowPrim gVal k)
+  (\(GrowPrim rHas _, GrowPrim rVal _) bf _ gids -> case evalInt64 expr bf of
+     Left err -> pure (Left err)
+     Right vals -> do
+       mHas <- readIORef rHas
+       mVal <- readIORef rVal
        let !(Mask _ ws) = bfActive bf
            !nw = VP.length ws
            goW !wIdx
-             | wIdx >= nw = V.unsafeFreeze mv
+             | wIdx >= nw = pure (Right ())
              | otherwise  =
                  let !base = wIdx `shiftL` 6
                      !w0   = VP.unsafeIndex ws wIdx
@@ -1718,27 +1935,34 @@ gFirstInt64 expr = GroupAgg Nothing
                            let !bit = countTrailingZeros w
                                !idx = base + bit
                                !gid = VP.unsafeIndex gids idx
-                           cur <- VM.unsafeRead mv gid
-                           case cur of
-                             Just _  -> goB (w .&. (w - 1))
-                             Nothing -> do
-                               VM.unsafeWrite mv gid (Just (VP.unsafeIndex vals idx))
-                               goB (w .&. (w - 1))
+                           !h <- VPM.unsafeRead mHas gid
+                           if h == 0
+                             then VPM.unsafeWrite mHas gid 1 >> VPM.unsafeWrite mVal gid (VP.unsafeIndex vals idx)
+                             else pure ()
+                           goB (w .&. (w - 1))
                  in goB w0
        goW 0)
+  (\(GrowPrim rHas _, GrowPrim rVal _) k -> do
+     mHas <- readIORef rHas
+     mVal <- readIORef rVal
+     V.generateM k $ \i -> do
+       !h <- VPM.unsafeRead mHas i
+       if h == 0 then pure Nothing else Just <$> VPM.unsafeRead mVal i)
   (\a b -> case a of Just _ -> a; Nothing -> b)
   id
 
 gFirstText :: Expr s T.Text -> GroupAgg s (Maybe T.Text)
-gFirstText expr = GroupAgg Nothing
-  (\bf numG gids -> do
-     vals <- evalText expr bf
-     Right $ runST $ do
-       mv <- VM.replicate numG (Nothing :: Maybe T.Text)
+gFirstText expr = GroupAgg
+  (newGrowBoxed (Nothing :: Maybe T.Text))
+  ensureGrowBoxed
+  (\(GrowBoxed ref _) bf _ gids -> case evalText expr bf of
+     Left err -> pure (Left err)
+     Right vals -> do
+       mv <- readIORef ref
        let !(Mask _ ws) = bfActive bf
            !nw = VP.length ws
            goW !wIdx
-             | wIdx >= nw = V.unsafeFreeze mv
+             | wIdx >= nw = pure (Right ())
              | otherwise  =
                  let !base = wIdx `shiftL` 6
                      !w0   = VP.unsafeIndex ws wIdx
@@ -1756,55 +1980,74 @@ gFirstText expr = GroupAgg Nothing
                                goB (w .&. (w - 1))
                  in goB w0
        goW 0)
+  (\(GrowBoxed ref _) k -> do
+     mv <- readIORef ref
+     V.generateM k (VM.unsafeRead mv))
   (\a b -> case a of Just _ -> a; Nothing -> b)
   id
 
 gVectorPrim :: VP.Prim a => (BatchFrame -> Either QueryError (VP.Vector a)) -> GroupAgg s (VP.Vector a)
-gVectorPrim evalFn = GroupAgg []
-  (\bf numG gids -> do
-     vals <- evalFn bf
-     Right $ runST $ do
-       mCnt <- VPM.replicate numG (0 :: Int)
-       let !(Mask _ ws) = bfActive bf
-           !nw = VP.length ws
-           countW !wIdx
-             | wIdx >= nw = pure ()
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     countB !w
-                       | w == 0    = countW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !gid = VP.unsafeIndex gids (base + bit)
-                           !c <- VPM.unsafeRead mCnt gid
-                           VPM.unsafeWrite mCnt gid (c + 1)
-                           countB (w .&. (w - 1))
-                 in countB w0
-       countW 0
-       mBufs <- V.generateM numG (\g -> VPM.unsafeNew =<< VPM.unsafeRead mCnt g)
-       mPos  <- VPM.replicate numG (0 :: Int)
-       let fillW !wIdx
-             | wIdx >= nw = V.generateM numG $ \g -> do
-                 !c <- VPM.unsafeRead mCnt g
-                 if c == 0
-                   then pure []
-                   else (: []) <$> VP.unsafeFreeze (V.unsafeIndex mBufs g)
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     fillB !w
-                       | w == 0    = fillW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !idx = base + bit
-                               !gid = VP.unsafeIndex gids idx
-                           !p <- VPM.unsafeRead mPos gid
-                           VPM.unsafeWrite (V.unsafeIndex mBufs gid) p (VP.unsafeIndex vals idx)
-                           VPM.unsafeWrite mPos gid (p + 1)
-                           fillB (w .&. (w - 1))
-                 in fillB w0
-       fillW 0)
+gVectorPrim evalFn = GroupAgg
+  (newGrowBoxed ([] :: [VP.Vector a]))
+  ensureGrowBoxed
+  (\(GrowBoxed ref _) bf numG gids -> case evalFn bf of
+     Left err -> pure (Left err)
+     Right vals -> do
+       mv <- readIORef ref
+       let chunks = runST $ do
+             mCnt <- VPM.replicate numG (0 :: Int)
+             let !(Mask _ ws) = bfActive bf
+                 !nw = VP.length ws
+                 countW !wIdx
+                   | wIdx >= nw = pure ()
+                   | otherwise  =
+                       let !base = wIdx `shiftL` 6
+                           !w0   = VP.unsafeIndex ws wIdx
+                           countB !w
+                             | w == 0    = countW (wIdx + 1)
+                             | otherwise = do
+                                 let !bit = countTrailingZeros w
+                                     !gid = VP.unsafeIndex gids (base + bit)
+                                 !c <- VPM.unsafeRead mCnt gid
+                                 VPM.unsafeWrite mCnt gid (c + 1)
+                                 countB (w .&. (w - 1))
+                       in countB w0
+             countW 0
+             mBufs <- V.generateM numG (\g -> VPM.unsafeNew =<< VPM.unsafeRead mCnt g)
+             mPos  <- VPM.replicate numG (0 :: Int)
+             let fillW !wIdx
+                   | wIdx >= nw = V.generateM numG $ \g -> do
+                       !c <- VPM.unsafeRead mCnt g
+                       if c == 0
+                         then pure Nothing
+                         else Just <$> VP.unsafeFreeze (V.unsafeIndex mBufs g)
+                   | otherwise  =
+                       let !base = wIdx `shiftL` 6
+                           !w0   = VP.unsafeIndex ws wIdx
+                           fillB !w
+                             | w == 0    = fillW (wIdx + 1)
+                             | otherwise = do
+                                 let !bit = countTrailingZeros w
+                                     !idx = base + bit
+                                     !gid = VP.unsafeIndex gids idx
+                                 !p <- VPM.unsafeRead mPos gid
+                                 VPM.unsafeWrite (V.unsafeIndex mBufs gid) p (VP.unsafeIndex vals idx)
+                                 VPM.unsafeWrite mPos gid (p + 1)
+                                 fillB (w .&. (w - 1))
+                       in fillB w0
+             fillW 0
+           appendAll !g
+             | g >= numG = pure (Right ())
+             | otherwise = case V.unsafeIndex chunks g of
+                 Nothing -> appendAll (g + 1)
+                 Just v  -> do
+                   cur <- VM.unsafeRead mv g
+                   VM.unsafeWrite mv g (v : cur)
+                   appendAll (g + 1)
+       appendAll 0)
+  (\(GrowBoxed ref _) k -> do
+     mv <- readIORef ref
+     V.generateM k (VM.unsafeRead mv))
   (\a b -> b ++ a)
   (VP.concat . reverse)
 
@@ -1815,51 +2058,67 @@ gVectorInt64 :: Expr s Int64 -> GroupAgg s (VP.Vector Int64)
 gVectorInt64 expr = gVectorPrim (evalInt64 expr)
 
 gVectorText :: Expr s T.Text -> GroupAgg s (V.Vector T.Text)
-gVectorText expr = GroupAgg []
-  (\bf numG gids -> do
-     vals <- evalText expr bf
-     Right $ runST $ do
-       mCnt <- VPM.replicate numG (0 :: Int)
-       let !(Mask _ ws) = bfActive bf
-           !nw = VP.length ws
-           countW !wIdx
-             | wIdx >= nw = pure ()
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     countB !w
-                       | w == 0    = countW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !gid = VP.unsafeIndex gids (base + bit)
-                           !c <- VPM.unsafeRead mCnt gid
-                           VPM.unsafeWrite mCnt gid (c + 1)
-                           countB (w .&. (w - 1))
-                 in countB w0
-       countW 0
-       mBufs <- V.generateM numG (\g -> VM.unsafeNew =<< VPM.unsafeRead mCnt g)
-       mPos  <- VPM.replicate numG (0 :: Int)
-       let fillW !wIdx
-             | wIdx >= nw = V.generateM numG $ \g -> do
-                 !c <- VPM.unsafeRead mCnt g
-                 if c == 0
-                   then pure []
-                   else (: []) <$> V.unsafeFreeze (V.unsafeIndex mBufs g)
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     fillB !w
-                       | w == 0    = fillW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !idx = base + bit
-                               !gid = VP.unsafeIndex gids idx
-                           !p <- VPM.unsafeRead mPos gid
-                           VM.unsafeWrite (V.unsafeIndex mBufs gid) p (V.unsafeIndex vals idx)
-                           VPM.unsafeWrite mPos gid (p + 1)
-                           fillB (w .&. (w - 1))
-                 in fillB w0
-       fillW 0)
+gVectorText expr = GroupAgg
+  (newGrowBoxed ([] :: [V.Vector T.Text]))
+  ensureGrowBoxed
+  (\(GrowBoxed ref _) bf numG gids -> case evalText expr bf of
+     Left err -> pure (Left err)
+     Right vals -> do
+       mv <- readIORef ref
+       let chunks = runST $ do
+             mCnt <- VPM.replicate numG (0 :: Int)
+             let !(Mask _ ws) = bfActive bf
+                 !nw = VP.length ws
+                 countW !wIdx
+                   | wIdx >= nw = pure ()
+                   | otherwise  =
+                       let !base = wIdx `shiftL` 6
+                           !w0   = VP.unsafeIndex ws wIdx
+                           countB !w
+                             | w == 0    = countW (wIdx + 1)
+                             | otherwise = do
+                                 let !bit = countTrailingZeros w
+                                     !gid = VP.unsafeIndex gids (base + bit)
+                                 !c <- VPM.unsafeRead mCnt gid
+                                 VPM.unsafeWrite mCnt gid (c + 1)
+                                 countB (w .&. (w - 1))
+                       in countB w0
+             countW 0
+             mBufs <- V.generateM numG (\g -> VM.unsafeNew =<< VPM.unsafeRead mCnt g)
+             mPos  <- VPM.replicate numG (0 :: Int)
+             let fillW !wIdx
+                   | wIdx >= nw = V.generateM numG $ \g -> do
+                       !c <- VPM.unsafeRead mCnt g
+                       if c == 0
+                         then pure Nothing
+                         else Just <$> V.unsafeFreeze (V.unsafeIndex mBufs g)
+                   | otherwise  =
+                       let !base = wIdx `shiftL` 6
+                           !w0   = VP.unsafeIndex ws wIdx
+                           fillB !w
+                             | w == 0    = fillW (wIdx + 1)
+                             | otherwise = do
+                                 let !bit = countTrailingZeros w
+                                     !idx = base + bit
+                                     !gid = VP.unsafeIndex gids idx
+                                 !p <- VPM.unsafeRead mPos gid
+                                 VM.unsafeWrite (V.unsafeIndex mBufs gid) p (V.unsafeIndex vals idx)
+                                 VPM.unsafeWrite mPos gid (p + 1)
+                                 fillB (w .&. (w - 1))
+                       in fillB w0
+             fillW 0
+           appendAll !g
+             | g >= numG = pure (Right ())
+             | otherwise = case V.unsafeIndex chunks g of
+                 Nothing -> appendAll (g + 1)
+                 Just v  -> do
+                   cur <- VM.unsafeRead mv g
+                   VM.unsafeWrite mv g (v : cur)
+                   appendAll (g + 1)
+       appendAll 0)
+  (\(GrowBoxed ref _) k -> do
+     mv <- readIORef ref
+     V.generateM k (VM.unsafeRead mv))
   (\a b -> b ++ a)
   (V.concat . reverse)
 

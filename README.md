@@ -64,6 +64,6 @@ Measured on a 30-column wide trade CSV (80k rows = 15.7 MB single-core; 320k row
 
 ```bash
 cabal run talos-query-examples   # 7 House of Leaves & Library of Babel v2 examples
-cabal test all                   # 15 Hedgehog + unit tests (zero warnings!)
+cabal test all                   # 18 Hedgehog + unit tests (zero warnings!)
 cabal bench talos-query-bench    # Head-to-head vs cassava + multi-core benchmarks
 ```

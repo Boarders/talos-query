@@ -19,6 +19,7 @@ module Talos.Query.Config
   , defaultRunConfig
     -- * Pipeline metadata & stream control types
   , Parallelism(..)
+  , parallelismLookbehind
   , ColProjection(..)
   , StageMeta(..)
   , StepFlow(..)
@@ -60,16 +61,48 @@ defaultRunConfig = RunConfig
   }
 
 -- | Whether a streaming stage can safely execute across independent parallel
--- partitions ('ParallelSafe') or requires sequential row order ('SequentialOnly').
+-- partitions:
+--
+-- * 'ParallelSafe': stateless and row-count preserving (safe anywhere in parallel).
+-- * 'ParallelFilter': stateless filter that may drop rows (safe in parallel, but
+--   cannot precede a 'ParallelLookbehind' scan without falling back to 'SequentialOnly').
+-- * 'ParallelLookbehind' @k@: bounded lookbehind of @k@ preceding rows (runs in
+--   parallel by warming up each worker slice's state on the @k@ rows before it).
+-- * 'ParallelLookbehindFiltered' @k@: bounded lookbehind @k@ followed by a filter.
+-- * 'SequentialOnly': unbounded cross-row state requiring single-core execution.
 data Parallelism
   = ParallelSafe
+  | ParallelFilter
+  | ParallelLookbehind !Int
+  | ParallelLookbehindFiltered !Int
   | SequentialOnly
   deriving (Show, Eq)
 
+-- | Extract the lookbehind row count required for parallel slice warmup, or
+-- 'Nothing' if the stage is 'SequentialOnly'.
+{-# INLINE parallelismLookbehind #-}
+parallelismLookbehind :: Parallelism -> Maybe Int
+parallelismLookbehind ParallelSafe                   = Just 0
+parallelismLookbehind ParallelFilter                 = Just 0
+parallelismLookbehind (ParallelLookbehind k)         = Just k
+parallelismLookbehind (ParallelLookbehindFiltered k) = Just k
+parallelismLookbehind SequentialOnly                 = Nothing
+
 instance Semigroup Parallelism where
   {-# INLINE (<>) #-}
-  ParallelSafe   <> x = x
-  SequentialOnly <> _ = SequentialOnly
+  ParallelSafe                 <> x                            = x
+  x                            <> ParallelSafe                 = x
+  SequentialOnly               <> _                            = SequentialOnly
+  _                            <> SequentialOnly               = SequentialOnly
+  ParallelFilter               <> ParallelFilter               = ParallelFilter
+  ParallelFilter               <> ParallelLookbehind _         = SequentialOnly
+  ParallelFilter               <> ParallelLookbehindFiltered _ = SequentialOnly
+  ParallelLookbehind k         <> ParallelFilter               = ParallelLookbehindFiltered k
+  ParallelLookbehindFiltered k <> ParallelFilter               = ParallelLookbehindFiltered k
+  ParallelLookbehind k1        <> ParallelLookbehind k2        = ParallelLookbehind (k1 + k2)
+  ParallelLookbehind k1        <> ParallelLookbehindFiltered k2 = ParallelLookbehindFiltered (k1 + k2)
+  ParallelLookbehindFiltered _ <> ParallelLookbehind _         = SequentialOnly
+  ParallelLookbehindFiltered _ <> ParallelLookbehindFiltered _ = SequentialOnly
 
 instance Monoid Parallelism where
   {-# INLINE mempty #-}

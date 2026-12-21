@@ -716,15 +716,74 @@ unitTests = testGroup "Unit Tests (v2 DSL: Scans, Split, Masked Setters, Joins, 
                &&& split (#exchange .== "IEX") (count &&& variance #price &&& stdDev #price)
           _  = from @RowS ≫ s1
       assertBool "all associative sinks + split carry dense GroupAgg" (sinkHasGroupAgg s1)
-      let qParSafe  = from @RowS ≫ keep (#exchange .== "IEX") ≫ variance #price
-          qSeqOnly  = from @RowS ≫ #chg ≔ #exchange ⨟ changed ≫ count
-          qNeedAll  = from @RowS ≫ emitCsvAll
-      assertEqual "stateless query is ParallelSafe" ParallelSafe (queryParallelism qParSafe)
-      assertEqual "Mealy scan query is SequentialOnly" SequentialOnly (queryParallelism qSeqOnly)
+      let qParSafe   = from @RowS ≫ #net ≔ #price * 1.05 ≫ variance #net
+          qParFilter = from @RowS ≫ keep (#exchange .== "IEX") ≫ variance #price
+          qParLB     = from @RowS ≫ #s ≔ #price ⨟ diff ⨟ rollingMean 20 ≫ sumOf #s
+          qParLBChg  = from @RowS ≫ #chg ≔ #exchange ⨟ changed ≫ count
+          qFilterLB  = from @RowS ≫ keep (#exchange .== "IEX") ≫ #s ≔ #price ⨟ diff ≫ sumOf #s
+          qSeqOnly   = from @RowS ≫ #e ≔ #price ⨟ ewma 0.1 ≫ sumOf #e
+          qNeedAll   = from @RowS ≫ emitCsvAll
+      assertEqual "pointwise query is ParallelSafe" ParallelSafe (queryParallelism qParSafe)
+      assertEqual "filter query is ParallelFilter" ParallelFilter (queryParallelism qParFilter)
+      assertEqual "diff >>> rollingMean 20 is ParallelLookbehind 20" (ParallelLookbehind 20) (queryParallelism qParLB)
+      assertEqual "changed scan is ParallelLookbehind 1" (ParallelLookbehind 1) (queryParallelism qParLBChg)
+      assertEqual "keep before lookbehind scan falls back to SequentialOnly" SequentialOnly (queryParallelism qFilterLB)
+      assertEqual "unbounded ewma scan is SequentialOnly" SequentialOnly (queryParallelism qSeqOnly)
       assertEqual "emitCsvAll needs all columns" NeedAllCols (queryNeededCols qNeedAll)
-      case queryNeededCols qParSafe of
+      case queryNeededCols qParFilter of
         NeedCols cols -> assertBool "projected query tracks needed columns" ("exchange" `elem` cols && "price" `elem` cols)
         NeedAllCols   -> assertBool "expected NeedCols" False
+
+  , testCase "ParallelLookbehind scans (diff ⨟ rollingMean 20, changed, lag) match sequential bit-for-bit" $ do
+      let nRows = 12000 :: Int
+          rows = [ ( ["IEX", "NYSE", "NASDAQ", "BATS"] !! ((i `div` 7) `mod` 4)
+                   , "SYM" <> T.pack (show (i `mod` 500))
+                   , fromIntegral (1000 + (i * 37) `mod` 5000) / 10.0
+                   , fromIntegral (100 + (i * 17) `mod` 9000)
+                   )
+                 | i <- [0 .. nRows - 1]
+                 ]
+          (csvBS, _) = mkPairInputs rows
+          cfgPar = defaultRunConfig { rcMinParallelBytes = 16384 }
+          qRoll = from @RowS ≫ #s ≔ #price ⨟ diff ⨟ rollingMean 20 ≫ vectorDouble #s
+          qChg  = from @RowS ≫ #c ≔ #exchange ⨟ changed ≫ countWhere #c
+          qLag  = from @RowS ≫ #l ≔ #price ⨟ lag 0.0 5 ≫ vectorDouble #l
+      rRollS <- run (csvBytes csvBS) qRoll
+      rRollP <- runWith cfgPar (csvPar csvBS) qRoll
+      rChgS  <- run (csvBytes csvBS) qChg
+      rChgP  <- runWith cfgPar (csvPar csvBS) qChg
+      rLagS  <- run (csvBytes csvBS) qLag
+      rLagP  <- runWith cfgPar (csvPar csvBS) qLag
+      case (rRollS, rRollP) of
+        (Right v1, Right v2) -> do
+          assertEqual "rollingMean vector length" (VP.length v1) (VP.length v2)
+          assertBool "rollingMean parallel matches sequential within 1e-12"
+            (and (zipWith (\a b -> abs (a - b) < 1e-12) (VP.toList v1) (VP.toList v2)))
+        other -> assertBool ("rollingMean failed: " ++ show other) False
+      assertEqual "changed parallel == sequential" rChgS rChgP
+      assertEqual "lag 5 parallel == sequential" rLagS rLagP
+
+  , testCase "Quote-parity parallel slicing handles multiline quoted fields & unclosed quotes" $ do
+      let mkLine i =
+            let ex = if even i then "IEX" else "NYSE"
+                note = if i `mod` 13 == 0
+                         then "\"multi\nline, \"\"quoted\"\"\nnote\""
+                         else "\"simple, \"\"ok\"\"\""
+            in BB.byteString ex <> ",AAPL," <> BB.doubleDec (fromIntegral i + 0.5)
+               <> "," <> BB.intDec (i * 10) <> "," <> BB.byteString note <> "\n"
+          csvBS = LBS.toStrict . BB.toLazyByteString $
+            "exchange,symbol,price,qty,note\n" <> foldMap mkLine [0 :: Int .. 4999]
+          cfgPar = defaultRunConfig { rcMinParallelBytes = 16384 }
+          q = from @RowS ≫ keep (#exchange .== "IEX") ≫ (count &&& sumInt64Of #qty &&& mean #price)
+      rSeq <- run (csvBytes csvBS) q
+      rPar <- runWith cfgPar (csvPar csvBS) q
+      assertEqual "multiline quoted CSV parallel == sequential" rSeq rPar
+      -- Unclosed quote must cleanly report an error, not silently misparse!
+      let badCsv = csvBS <> "IEX,AAPL,1.0,10,\"unclosed quote\n"
+      rBad <- runWith cfgPar (csvPar badCsv) q
+      case rBad of
+        Left _  -> pure ()
+        Right _ -> assertBool "expected error on unclosed quote" False
   ]
 
 main :: IO ()

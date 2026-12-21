@@ -116,6 +116,7 @@ module Talos.Query.Expr
   , evalOptDouble
   , evalOptInt64
   , evalOptText
+  , runSingleBatchDoubleScan
   , runSingleBatchPrimScan
   , runSingleBatchSegPrimScan
   , runSingleBatchBoolScan
@@ -156,7 +157,7 @@ import Talos.Query.Mask
   ( Boolean(..), Mask(..), maskAnd, maskAndNot, maskFalse, maskIndicatorDouble
   , maskOr, maskSelectPrim, maskTest, maskXor
   )
-import Talos.Query.Scan (StatefulScan(..), changed, segmentedScan)
+import Talos.Query.Scan (DoubleBatchKernel(..), StatefulScan(..), changed, segmentedScan)
 import Talos.Query.Schema
   ( Json, Label(..), LookupCol, ResolveCol, RowProxy(..), labelText )
 
@@ -846,15 +847,15 @@ evalMask expr bf = case expr of
     v1 <- evalText e1 bf
     v2 <- evalText e2 bf
     Right (evalBinBoxedMaskActive p (bfActive bf) v1 v2)
-  EScan tag src (StatefulScan s0 step) ->
+  EScan tag src (StatefulScan _ s0 step _) ->
     snd <$> runSingleBatchBoolScan tag src s0 step bf
-  EScanSeg tag me src (StatefulScan s0 step) -> do
+  EScanSeg tag me src (StatefulScan _ s0 step _) -> do
     bMask <- evalMask me bf
     snd <$> runSingleBatchSegBoolScan tag bMask src s0 step bf
-  EScanRst tag kExpr src (StatefulScan s0 step) -> do
+  EScanRst tag kExpr src (StatefulScan _ s0 step _) -> do
     kv <- evalText kExpr bf
     case changed @T.Text of
-      StatefulScan c0 stepC ->
+      StatefulScan _ c0 stepC _ ->
         let (_, bMask) = runBoolOnBoxed (bfActive bf) kv c0 stepC
         in snd <$> runSingleBatchSegBoolScan tag bMask src s0 step bf
 
@@ -940,15 +941,15 @@ evalDouble expr bf = case expr of
   ECoalesceD def e -> do
     (v, valid) <- evalOptDouble e bf
     Right $ VP.generate (bfLen bf) (\i -> if maskTest valid i then VP.unsafeIndex v i else def)
-  EScan tag src (StatefulScan s0 step) ->
-    snd <$> runSingleBatchPrimScan tag src s0 step bf 0.0
-  EScanSeg tag me src (StatefulScan s0 step) -> do
+  EScan tag src (StatefulScan _ s0 step bk) ->
+    snd <$> runSingleBatchDoubleScan tag src s0 step bk bf
+  EScanSeg tag me src (StatefulScan _ s0 step _) -> do
     bMask <- evalMask me bf
     snd <$> runSingleBatchSegPrimScan tag bMask src s0 step bf 0.0
-  EScanRst tag kExpr src (StatefulScan s0 step) -> do
+  EScanRst tag kExpr src (StatefulScan _ s0 step _) -> do
     kv <- evalText kExpr bf
     case changed @T.Text of
-      StatefulScan c0 stepC ->
+      StatefulScan _ c0 stepC _ ->
         let (_, bMask) = runBoolOnBoxed (bfActive bf) kv c0 stepC
         in snd <$> runSingleBatchSegPrimScan tag bMask src s0 step bf 0.0
 
@@ -966,15 +967,15 @@ evalInt64 expr bf = case expr of
   ECoalesceI def e -> do
     (v, valid) <- evalOptInt64 e bf
     Right $ VP.generate (bfLen bf) (\i -> if maskTest valid i then VP.unsafeIndex v i else def)
-  EScan tag src (StatefulScan s0 step) ->
+  EScan tag src (StatefulScan _ s0 step _) ->
     snd <$> runSingleBatchPrimScan tag src s0 step bf 0
-  EScanSeg tag me src (StatefulScan s0 step) -> do
+  EScanSeg tag me src (StatefulScan _ s0 step _) -> do
     bMask <- evalMask me bf
     snd <$> runSingleBatchSegPrimScan tag bMask src s0 step bf 0
-  EScanRst tag kExpr src (StatefulScan s0 step) -> do
+  EScanRst tag kExpr src (StatefulScan _ s0 step _) -> do
     kv <- evalText kExpr bf
     case changed @T.Text of
-      StatefulScan c0 stepC ->
+      StatefulScan _ c0 stepC _ ->
         let (_, bMask) = runBoolOnBoxed (bfActive bf) kv c0 stepC
         in snd <$> runSingleBatchSegPrimScan tag bMask src s0 step bf 0
 
@@ -1002,6 +1003,16 @@ evalOptText (EColOptText name) bf = readColOptText name bf
 evalOptText _ _ = Left (CustomQueryError "Unsupported Maybe Text expression")
 
 -- Single-batch fallback helpers for inline scan expressions
+
+runSingleBatchDoubleScan
+  :: ScanInputTag a -> Expr s a -> st -> (st -> a -> (st, Double))
+  -> DoubleBatchKernel st a Double -> BatchFrame
+  -> Either QueryError (st, VP.Vector Double)
+runSingleBatchDoubleScan tag src st step bk bf = case (tag, bk) of
+  (SITDouble, DoubleBatchKernel k) -> do
+    v <- evalDouble src bf
+    Right (k st (bfActive bf) v)
+  _ -> runSingleBatchPrimScan tag src st step bf 0.0
 
 runSingleBatchPrimScan
   :: VP.Prim b

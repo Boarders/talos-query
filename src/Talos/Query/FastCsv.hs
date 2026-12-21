@@ -36,7 +36,9 @@ module Talos.Query.FastCsv
   , eqShortAddr#
   , copyAddrToShort#
     -- * Zero-copy SIMD projected batch streaming
+  , countQuotesSimd
   , scanProjectedSlice
+  , scanProjectedQuotedSlice
   ) where
 
 import Control.Monad.ST (ST)
@@ -351,6 +353,58 @@ finishPairMasks# qA qB =
   let !combined = pairOr# qA qB
   in unpackWord64X2# (unsafeCoerce# combined :: Word64X2#)
 
+{-# INLINE finishSingleMask# #-}
+finishSingleMask# :: Word8X16# -> Word64#
+finishSingleMask# qA =
+  let !(# lo, _ #) = finishPairMasks# qA qA
+  in lo
+
+{-# INLINE prefixXor64# #-}
+prefixXor64# :: Word64# -> Word64#
+prefixXor64# x0 =
+  let !x1 = xor64# x0 (uncheckedShiftL64# x0 1#)
+      !x2 = xor64# x1 (uncheckedShiftL64# x1 2#)
+      !x3 = xor64# x2 (uncheckedShiftL64# x2 4#)
+      !x4 = xor64# x3 (uncheckedShiftL64# x3 8#)
+      !x5 = xor64# x4 (uncheckedShiftL64# x4 16#)
+  in xor64# x5 (uncheckedShiftL64# x5 32#)
+
+-- | Count occurrences of a byte (e.g. quote @0x22@) in a 'BS.ByteString' using
+-- 128-bit SIMD (@Word8X16#@ + @POPCNT@). Used for O(1) RFC 4180 quote-parity
+-- calculation at parallel slice boundaries.
+countQuotesSimd :: Word8 -> BS.ByteString -> Int
+countQuotesSimd quoteW8 bs
+  | BS.null bs = 0
+  | otherwise = BSI.accursedUnutterablePerformIO $ do
+      let !(BSI.BS fptr bsLen) = bs
+          !(I# rawLen#) = bsLen
+      withForeignPtr fptr $ \(Ptr baseAddr#) -> do
+        let !vOne   = splat16# 1##
+            !vQuote = splatW8# quoteW8
+            !vBitMask = packWord8X16#
+              (# wordToWord8# 0x01##, wordToWord8# 0x02##, wordToWord8# 0x04##, wordToWord8# 0x08##
+               , wordToWord8# 0x10##, wordToWord8# 0x20##, wordToWord8# 0x40##, wordToWord8# 0x80##
+               , wordToWord8# 0x01##, wordToWord8# 0x02##, wordToWord8# 0x04##, wordToWord8# 0x08##
+               , wordToWord8# 0x10##, wordToWord8# 0x20##, wordToWord8# 0x40##, wordToWord8# 0x80## #)
+            !(W8# qW8#) = quoteW8
+            go64 bo# acc#
+              | isTrue# (bo# +# 64# <=# rawLen#) =
+                  let !c0 = indexWord8OffAddrAsWord8X16# baseAddr# bo#
+                      !c1 = indexWord8OffAddrAsWord8X16# baseAddr# (bo# +# 16#)
+                      !c2 = indexWord8OffAddrAsWord8X16# baseAddr# (bo# +# 32#)
+                      !c3 = indexWord8OffAddrAsWord8X16# baseAddr# (bo# +# 48#)
+                      !qM = finishSingleMask# $ reduce4to16# vBitMask
+                              (eqVec16# vOne vQuote c0) (eqVec16# vOne vQuote c1)
+                              (eqVec16# vOne vQuote c2) (eqVec16# vOne vQuote c3)
+                  in go64 (bo# +# 64#) (acc# +# word2Int# (popCnt64# qM))
+              | otherwise = goTail bo# acc#
+            goTail p# acc#
+              | isTrue# (p# >=# rawLen#) = pure (I# acc#)
+              | isTrue# (eqWord8# (indexWord8OffAddr# baseAddr# p#) qW8#) =
+                  goTail (p# +# 1#) (acc# +# 1#)
+              | otherwise = goTail (p# +# 1#) acc#
+        go64 0# 0#
+
 {-# INLINE w64# #-}
 w64# :: Word -> Word64#
 w64# (W# w#) = wordToWord64# w#
@@ -577,3 +631,254 @@ scanProjectedSlice opts colMap colToSlot nextNeeded numProj batchSize bs st0 acc
                       popStructurals byteOff sRem# lMask# row (col + 1) (pos + 1) st acc
 
         goBlock 0 0 0 0 st0 acc0
+
+-- | Quote-aware zero-copy 128-bit SIMD projected CSV scanner.
+--
+-- Tracks exact RFC 4180 quote state via 64-bit prefix-XOR so quoted fields in
+-- unprojected columns (including embedded commas, escaped @""@, and embedded
+-- newlines) are skipped cleanly at full SIMD speed.
+--
+-- Returns @Right Nothing@ if any *projected* column cell contains a quote byte
+-- or if the slice ends with an unclosed quote, allowing the caller to fall back
+-- cleanly to the full RFC 4180 parser for that slice only.
+scanProjectedQuotedSlice
+  :: forall st acc. COpts.CsvOptions
+  -> Word8                          -- ^ quote byte (e.g. 0x22)
+  -> HM.HashMap T.Text Int          -- ^ colName -> projected slot 0..K-1
+  -> VP.Vector Int                  -- ^ colToSlot[colIdx] = slot (>=0) or -1, len = maxCol+1
+  -> VP.Vector Int                  -- ^ nextNeeded[colIdx] = smallest needed col >= colIdx
+  -> Int                            -- ^ K = number of projected columns
+  -> Int                            -- ^ batchSize (e.g. 4096)
+  -> BS.ByteString                  -- ^ CSV body slice starting at inQuote == 0
+  -> st
+  -> acc
+  -> (st -> acc -> ProjChunk -> Either QueryError (st, acc, StepFlow))
+  -> IO (Either QueryError (Maybe (st, acc, StepFlow)))
+scanProjectedQuotedSlice opts quoteW8 colMap colToSlot nextNeeded numProj batchSize bs st0 acc0 onBatch
+  | BS.null bs = pure (Right (Just (st0, acc0, Continue)))
+  | otherwise = do
+      let !(BSI.BS fptr bsLen) = bs
+          !maxCol  = VP.length colToSlot - 1
+          !bufLen  = max 1 (numProj * batchSize)
+          !delimW8 = COpts.csvDelimiter opts
+          !(W8# qW8#) = quoteW8
+      mStarts <- VPM.unsafeNew bufLen
+      mEnds   <- VPM.unsafeNew bufLen
+      tailArr <- VPM.replicate 64 (0x20 :: Word8)
+      withForeignPtr fptr $ \(Ptr baseAddr#) -> do
+        let !vOne   = splat16# 1##
+            !vDelim = splatW8# delimW8
+            !vLf    = splat16# 0x0A##
+            !vQuote = splatW8# quoteW8
+            !vBitMask = packWord8X16#
+              (# wordToWord8# 0x01##, wordToWord8# 0x02##, wordToWord8# 0x04##, wordToWord8# 0x08##
+               , wordToWord8# 0x10##, wordToWord8# 0x20##, wordToWord8# 0x40##, wordToWord8# 0x80##
+               , wordToWord8# 0x01##, wordToWord8# 0x02##, wordToWord8# 0x04##, wordToWord8# 0x08##
+               , wordToWord8# 0x10##, wordToWord8# 0x20##, wordToWord8# 0x40##, wordToWord8# 0x80## #)
+            !(I# rawLen#) = bsLen
+
+            flushBatch !nRows !st !acc = do
+              fStarts <- VP.unsafeFreeze mStarts
+              fEnds   <- VP.unsafeFreeze mEnds
+              let !pc = ProjChunk fptr baseAddr# colMap fStarts fEnds batchSize nRows
+              pure (onBatch st acc pc)
+
+            {-# INLINE spanHasQuote #-}
+            spanHasQuote !(I# s#) !(I# e#) = go s#
+              where
+                go p#
+                  | isTrue# (p# >=# e#) = False
+                  | isTrue# (eqWord8# (indexWord8OffAddr# baseAddr# p#) qW8#) = True
+                  | otherwise = go (p# +# 1#)
+
+            -- Returns True if a projected cell contained a quote byte (triggering slice fallback)
+            {-# INLINE recordCellQ #-}
+            recordCellQ !blockOff !qMask# !row !col !fStart !fEnd =
+              if col <= maxCol
+                then let !slot = VP.unsafeIndex colToSlot col
+                     in if slot >= 0
+                          then
+                            let !hasQ =
+                                  if isTrue# (eqWord64# qMask# (w64# 0)) && fStart >= blockOff
+                                    then False
+                                    else spanHasQuote fStart fEnd
+                            in if hasQ
+                                 then pure True
+                                 else do
+                                   let !off = slot * batchSize + row
+                                   VPM.unsafeWrite mStarts off (fromIntegral fStart)
+                                   VPM.unsafeWrite mEnds   off (fromIntegral fEnd)
+                                   pure False
+                          else pure False
+                else pure False
+
+            goBlock :: Int -> Word64# -> Int -> Int -> Int -> st -> acc
+                    -> IO (Either QueryError (Maybe (st, acc, StepFlow)))
+            goBlock !byteOff !carry# !row !col !fStart !st !acc
+              | byteOff >= bsLen =
+                  if isTrue# (neWord64# carry# (w64# 0))
+                    then pure (Right Nothing) -- unclosed quote -> defer to strict parser
+                    else if fStart < bsLen
+                      then do
+                        bailed <- recordCellQ byteOff (w64# 1) row col fStart bsLen
+                        if bailed
+                          then pure (Right Nothing)
+                          else do
+                            eRes <- flushBatch (row + 1) st acc
+                            case eRes of
+                              Left err -> pure (Left err)
+                              Right r  -> pure (Right (Just r))
+                      else if row > 0
+                        then do
+                          eRes <- flushBatch row st acc
+                          case eRes of
+                            Left err -> pure (Left err)
+                            Right r  -> pure (Right (Just r))
+                        else pure (Right (Just (st, acc, Continue)))
+              | otherwise = do
+                  let !(I# bo#) = byteOff
+                  !(W64# dRaw#, W64# lRaw#, W64# qRaw#) <-
+                    if isTrue# (bo# +# 64# <=# rawLen#)
+                      then do
+                        let !c0 = indexWord8OffAddrAsWord8X16# baseAddr# bo#
+                            !c1 = indexWord8OffAddrAsWord8X16# baseAddr# (bo# +# 16#)
+                            !c2 = indexWord8OffAddrAsWord8X16# baseAddr# (bo# +# 32#)
+                            !c3 = indexWord8OffAddrAsWord8X16# baseAddr# (bo# +# 48#)
+                            !qD = reduce4to16# vBitMask
+                                    (eqVec16# vOne vDelim c0) (eqVec16# vOne vDelim c1)
+                                    (eqVec16# vOne vDelim c2) (eqVec16# vOne vDelim c3)
+                            !qL = reduce4to16# vBitMask
+                                    (eqVec16# vOne vLf c0) (eqVec16# vOne vLf c1)
+                                    (eqVec16# vOne vLf c2) (eqVec16# vOne vLf c3)
+                            !qQ = reduce4to16# vBitMask
+                                    (eqVec16# vOne vQuote c0) (eqVec16# vOne vQuote c1)
+                                    (eqVec16# vOne vQuote c2) (eqVec16# vOne vQuote c3)
+                            !(# dM, lM #) = finishPairMasks# qD qL
+                            !qM           = finishSingleMask# qQ
+                        pure (W64# dM, W64# lM, W64# qM)
+                      else do
+                        let !remBytes = bsLen - byteOff
+                            copyTail !i
+                              | i >= remBytes = fillPad i
+                              | otherwise = do
+                                  let !(I# i#) = i
+                                      !b = W8# (indexWord8OffAddr# baseAddr# (bo# +# i#))
+                                  VPM.unsafeWrite tailArr i b
+                                  copyTail (i + 1)
+                            fillPad !i
+                              | i >= 64   = pure ()
+                              | otherwise = VPM.unsafeWrite tailArr i 0x20 >> fillPad (i + 1)
+                        copyTail 0
+                        VP.Vector _ _ (ByteArray tba#) <- VP.unsafeFreeze tailArr
+                        let !c0 = indexWord8ArrayAsWord8X16# tba# 0#
+                            !c1 = indexWord8ArrayAsWord8X16# tba# 16#
+                            !c2 = indexWord8ArrayAsWord8X16# tba# 32#
+                            !c3 = indexWord8ArrayAsWord8X16# tba# 48#
+                            !vm = validBlockMask# bo# rawLen#
+                            !qD = reduce4to16# vBitMask
+                                    (eqVec16# vOne vDelim c0) (eqVec16# vOne vDelim c1)
+                                    (eqVec16# vOne vDelim c2) (eqVec16# vOne vDelim c3)
+                            !qL = reduce4to16# vBitMask
+                                    (eqVec16# vOne vLf c0) (eqVec16# vOne vLf c1)
+                                    (eqVec16# vOne vLf c2) (eqVec16# vOne vLf c3)
+                            !qQ = reduce4to16# vBitMask
+                                    (eqVec16# vOne vQuote c0) (eqVec16# vOne vQuote c1)
+                                    (eqVec16# vOne vQuote c2) (eqVec16# vOne vQuote c3)
+                            !(# dM, lM #) = finishPairMasks# qD qL
+                            !qM           = finishSingleMask# qQ
+                        pure (W64# (and64# dM vm), W64# (and64# lM vm), W64# (and64# qM vm))
+
+                  let !inQ#      = xor64# (prefixXor64# qRaw#) carry#
+                      !nextCarry = if isTrue# (neWord64# (and64# inQ# (uncheckedShiftL64# (w64# 1) 63#)) (w64# 0))
+                                     then not64# (w64# 0)
+                                     else w64# 0
+                      !notInQ#   = not64# inQ#
+                      !dMask#    = and64# dRaw# notInQ#
+                      !lMask#    = and64# lRaw# notInQ#
+
+                  if isTrue# (eqWord64# lMask# (w64# 0))
+                    then
+                      if col > maxCol
+                        then goBlock (byteOff + 64) nextCarry row col fStart st acc
+                        else
+                          let !nCommas = I# (word2Int# (popCnt64# dMask#))
+                              !nextN   = VP.unsafeIndex nextNeeded col
+                          in if col + nCommas < nextN
+                               then goBlock (byteOff + 64) nextCarry row (col + nCommas) fStart st acc
+                               else popDelimOnlyQ byteOff nextCarry qRaw# dMask# row col fStart st acc
+                    else
+                      popStructuralsQ byteOff nextCarry qRaw# (or64# dMask# lMask#) lMask# row col fStart st acc
+
+            popDelimOnlyQ !byteOff !nextCarry !qRaw# !dMask# !row !col !fStart !st !acc
+              | isTrue# (eqWord64# dMask# (w64# 0)) =
+                  goBlock (byteOff + 64) nextCarry row col fStart st acc
+              | col > maxCol =
+                  goBlock (byteOff + 64) nextCarry row col fStart st acc
+              | otherwise = do
+                  let !bit# = word2Int# (ctz64# dMask#)
+                      !pos  = byteOff + I# bit#
+                      !rem# = and64# dMask# (subWord64# dMask# (w64# 1))
+                  bailed <- recordCellQ byteOff qRaw# row col fStart pos
+                  if bailed
+                    then pure (Right Nothing)
+                    else popDelimOnlyQ byteOff nextCarry qRaw# rem# row (col + 1) (pos + 1) st acc
+
+            popStructuralsQ !byteOff !nextCarry !qRaw# !sMask# !lMask# !row !col !fStart !st !acc
+              | isTrue# (eqWord64# sMask# (w64# 0)) =
+                  goBlock (byteOff + 64) nextCarry row col fStart st acc
+              | col > maxCol =
+                  if isTrue# (eqWord64# lMask# (w64# 0))
+                    then goBlock (byteOff + 64) nextCarry row col fStart st acc
+                    else do
+                      let !nlBit#  = word2Int# (ctz64# lMask#)
+                          !nlPos   = byteOff + I# nlBit#
+                          !lRem#   = and64# lMask# (subWord64# lMask# (w64# 1))
+                          !afterM# = if isTrue# (nlBit# >=# 63#)
+                                       then w64# 0
+                                       else not64# (subWord64# (uncheckedShiftL64# (w64# 1) (nlBit# +# 1#)) (w64# 1))
+                          !sRem#   = and64# sMask# afterM#
+                          !row'    = row + 1
+                      if row' >= batchSize
+                        then do
+                          eRes <- flushBatch row' st acc
+                          case eRes of
+                            Left err -> pure (Left err)
+                            Right (!st', !acc', Continue) -> popStructuralsQ byteOff nextCarry qRaw# sRem# lRem# 0 0 (nlPos + 1) st' acc'
+                            Right (!st', !acc', Stop)     -> pure (Right (Just (st', acc', Stop)))
+                        else popStructuralsQ byteOff nextCarry qRaw# sRem# lRem# row' 0 (nlPos + 1) st acc
+              | otherwise = do
+                  let !bit#  = word2Int# (ctz64# sMask#)
+                      !pos   = byteOff + I# bit#
+                      !bitM# = uncheckedShiftL64# (w64# 1) bit#
+                      !sRem# = and64# sMask# (subWord64# sMask# (w64# 1))
+                      !isLf  = isTrue# (neWord64# (and64# lMask# bitM#) (w64# 0))
+                  if isLf
+                    then do
+                      let !(I# pos#) = pos
+                          !endPos = if pos > fStart && isTrue# (eqWord8# (indexWord8OffAddr# baseAddr# (pos# -# 1#)) (wordToWord8# 0x0D##))
+                                      then pos - 1
+                                      else pos
+                          !lRem# = xor64# lMask# bitM#
+                      if col == 0 && endPos == fStart && COpts.csvSkipBlankLines opts
+                        then popStructuralsQ byteOff nextCarry qRaw# sRem# lRem# row 0 (pos + 1) st acc
+                        else do
+                          bailed <- recordCellQ byteOff qRaw# row col fStart endPos
+                          if bailed
+                            then pure (Right Nothing)
+                            else do
+                              let !row' = row + 1
+                              if row' >= batchSize
+                                then do
+                                  eRes <- flushBatch row' st acc
+                                  case eRes of
+                                    Left err -> pure (Left err)
+                                    Right (!st', !acc', Continue) -> popStructuralsQ byteOff nextCarry qRaw# sRem# lRem# 0 0 (pos + 1) st' acc'
+                                    Right (!st', !acc', Stop)     -> pure (Right (Just (st', acc', Stop)))
+                                else popStructuralsQ byteOff nextCarry qRaw# sRem# lRem# row' 0 (pos + 1) st acc
+                    else do
+                      bailed <- recordCellQ byteOff qRaw# row col fStart pos
+                      if bailed
+                        then pure (Right Nothing)
+                        else popStructuralsQ byteOff nextCarry qRaw# sRem# lMask# row (col + 1) (pos + 1) st acc
+
+        goBlock 0 (w64# 0) 0 0 0 st0 acc0
