@@ -1,7 +1,9 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE UnboxedTuples #-}
 
 -- | First-class packed bitmasks ('Mask') — subobjects of a 4,096-row columnar
 -- batch — with APL / BQN / q-inspired bit-parallel operations and a shared
@@ -73,6 +75,32 @@ module Talos.Query.Mask
   , cmpInt64Gt
   , cmpInt64Ge
   , cmpInt64Between
+    -- * 128-bit GHC SIMD (Word8X16#) byte-column comparisons -> Mask (64 rows / Word64!)
+  , cmpWord8Eq
+  , cmpWord8Ne
+  , cmpWord8Lt
+  , cmpWord8Le
+  , cmpWord8Gt
+  , cmpWord8Ge
+  , maskCmpWord8Eq
+  , maskCmpWord8Ne
+  , maskCmpWord8Lt
+  , maskCmpWord8Le
+  , maskCmpWord8Gt
+  , maskCmpWord8Ge
+    -- * 128-bit GHC SIMD (Word32X4#) 32-bit unsigned column comparisons -> Mask
+  , cmpWord32Eq
+  , cmpWord32Ne
+  , cmpWord32Lt
+  , cmpWord32Le
+  , cmpWord32Gt
+  , cmpWord32Ge
+  , maskCmpWord32Eq
+  , maskCmpWord32Ne
+  , maskCmpWord32Lt
+  , maskCmpWord32Le
+  , maskCmpWord32Gt
+  , maskCmpWord32Ge
     -- * Zero-allocation masked reductions (TZCNT active-bit loops)
   , maskSumDouble
   , maskSumInt64
@@ -100,13 +128,17 @@ import Data.Bits
   , (.&.), (.|.), xor
   )
 import Data.Int (Int64)
+import Data.Primitive.ByteArray (ByteArray(..))
 import Data.Primitive.Types (Prim)
 import qualified Data.Vector as V
 import qualified Data.Vector.Mutable as VM
 import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Primitive.Mutable as VPM
-import Data.Word (Word64)
+import Data.Word (Word8, Word32, Word64)
+import GHC.Exts
 import GHC.Generics (Generic)
+import GHC.Prim
+import GHC.Word (Word8(..), Word32(..), Word64(..))
 
 --------------------------------------------------------------------------------
 -- Boolean / Subobject Lattice Typeclass (Unicode + ASCII aliases)
@@ -451,6 +483,241 @@ cmpInt64Ge !v = cmpPrimMask (>= v)
 
 cmpInt64Between :: Int64 -> Int64 -> VP.Vector Int64 -> Mask
 cmpInt64Between !lo !hi = cmpPrimMask (\x -> x >= lo && x <= hi)
+
+--------------------------------------------------------------------------------
+-- 128-bit GHC SIMD (Word8X16#) Byte-Column Comparisons -> Mask
+--
+-- Processes 64 consecutive Word8 lanes (4 x 128-bit NEON/SSE vectors) directly
+-- into ONE Word64 bitmask word via GHC's native Word8X16# primops.
+--------------------------------------------------------------------------------
+
+-- | 3 NEON instructions per 16 bytes: eor.16b, umin.16b, sub.16b.
+-- Produces 0xFF in matching lanes and 0x00 in non-matching lanes.
+{-# INLINE w8EqVec16# #-}
+w8EqVec16# :: Word8X16# -> Word8X16# -> Word8X16# -> Word8X16#
+w8EqVec16# vOne vTarget v =
+  let !d = xorWord8X16# v vTarget
+      !m = minWord8X16# d vOne
+  in minusWord8X16# m vOne
+
+-- | Unsigned lane-wise @v <= vTarget@: @min(v, vTarget) == v@ -> 0xFF/0x00.
+{-# INLINE w8LeVec16# #-}
+w8LeVec16# :: Word8X16# -> Word8X16# -> Word8X16# -> Word8X16#
+w8LeVec16# vOne vTarget v =
+  w8EqVec16# vOne v (minWord8X16# v vTarget)
+
+-- | Unsigned lane-wise @v >= vTarget@: @max(v, vTarget) == v@ -> 0xFF/0x00.
+{-# INLINE w8GeVec16# #-}
+w8GeVec16# :: Word8X16# -> Word8X16# -> Word8X16# -> Word8X16#
+w8GeVec16# vOne vTarget v =
+  w8EqVec16# vOne v (maxWord8X16# v vTarget)
+
+{-# INLINE w8PairOr# #-}
+w8PairOr# :: Word8X16# -> Word8X16# -> Word8X16#
+w8PairOr# a b =
+  orWord8X16#
+    (shuffleWord8X16# a b (# 0#,2#,4#,6#,8#,10#,12#,14#, 16#,18#,20#,22#,24#,26#,28#,30# #))
+    (shuffleWord8X16# a b (# 1#,3#,5#,7#,9#,11#,13#,15#, 17#,19#,21#,23#,25#,27#,29#,31# #))
+
+-- | Pack four 16-lane 0xFF/0x00 match vectors (64 lanes total) into one Word64#.
+{-# INLINE w8Pack64# #-}
+w8Pack64# :: Word8X16# -> Word8X16# -> Word8X16# -> Word8X16# -> Word8X16# -> Word64#
+w8Pack64# vBitMask m0 m1 m2 m3 =
+  let !b0 = andWord8X16# m0 vBitMask
+      !b1 = andWord8X16# m1 vBitMask
+      !b2 = andWord8X16# m2 vBitMask
+      !b3 = andWord8X16# m3 vBitMask
+      !p0 = w8PairOr# b0 b1
+      !p1 = w8PairOr# b2 b3
+      !q  = w8PairOr# p0 p1
+      !c  = w8PairOr# q q
+      !(# lo, _ #) = unpackWord64X2# (unsafeCoerce# c :: Word64X2#)
+  in lo
+
+-- | Generic active-mask-aware 128-bit SIMD Word8 comparison engine.
+--
+-- For each 64-row output word:
+-- * If @activeWord == 0@: skips all 64 bytes in 1 cycle.
+-- * If a full 64-byte block is available: loads 4 x 16 bytes into @Word8X16#@
+--   registers, evaluates @vecCmp@ across all 64 lanes in parallel, packs into
+--   one @Word64#@, optionally complements for @Ne/Gt/Lt@, and ANDs with @w0@.
+-- * For the final partial word (< 64 trailing rows): falls back cleanly to a
+--   scalar TZCNT loop over active bits.
+{-# INLINE simdWord8MaskCore #-}
+simdWord8MaskCore
+  :: (Word8X16# -> Word8X16# -> Word8X16# -> Word8X16#)
+  -> Bool
+  -> (Word8 -> Bool)
+  -> Word8
+  -> Mask
+  -> VP.Vector Word8
+  -> Mask
+simdWord8MaskCore vecCmp !invertOut scalarPred !(W8# t#) (Mask n activeWs) v@(VP.Vector (I# vOff#) (I# vLen#) (ByteArray ba#)) =
+  let !vOne     = broadcastWord8X16# (wordToWord8# 1##)
+      !vTarget  = broadcastWord8X16# t#
+      !vBitMask = packWord8X16#
+        (# wordToWord8# 0x01##, wordToWord8# 0x02##, wordToWord8# 0x04##, wordToWord8# 0x08##
+         , wordToWord8# 0x10##, wordToWord8# 0x20##, wordToWord8# 0x40##, wordToWord8# 0x80##
+         , wordToWord8# 0x01##, wordToWord8# 0x02##, wordToWord8# 0x04##, wordToWord8# 0x08##
+         , wordToWord8# 0x10##, wordToWord8# 0x20##, wordToWord8# 0x40##, wordToWord8# 0x80## #)
+      !effLen = min n (I# vLen#)
+      !nw     = VP.length activeWs
+  in Mask effLen $ VP.generate nw $ \wIdx ->
+       let !base@(I# base#) = wIdx `shiftL` 6
+           !w0              = VP.unsafeIndex activeWs wIdx
+       in if w0 == 0
+            then 0
+            else if base + 64 <= effLen
+              then
+                let !bo# = vOff# +# base#
+                    !c0  = indexWord8ArrayAsWord8X16# ba# bo#
+                    !c1  = indexWord8ArrayAsWord8X16# ba# (bo# +# 16#)
+                    !c2  = indexWord8ArrayAsWord8X16# ba# (bo# +# 32#)
+                    !c3  = indexWord8ArrayAsWord8X16# ba# (bo# +# 48#)
+                    !m64 = W64# (w8Pack64# vBitMask
+                             (vecCmp vOne vTarget c0)
+                             (vecCmp vOne vTarget c1)
+                             (vecCmp vOne vTarget c2)
+                             (vecCmp vOne vTarget c3))
+                in if invertOut then w0 .&. complement m64 else w0 .&. m64
+              else
+                let go !w !acc
+                      | w == 0    = acc
+                      | otherwise =
+                          let !bit = countTrailingZeros w
+                              !idx = base + bit
+                              !acc' = if idx < effLen && scalarPred (VP.unsafeIndex v idx)
+                                        then acc .|. (1 `shiftL` bit)
+                                        else acc
+                          in go (w .&. (w - 1)) acc'
+                in go w0 0
+
+maskCmpWord8Eq, maskCmpWord8Ne, maskCmpWord8Lt, maskCmpWord8Le, maskCmpWord8Gt, maskCmpWord8Ge
+  :: Word8 -> Mask -> VP.Vector Word8 -> Mask
+maskCmpWord8Eq !t = simdWord8MaskCore w8EqVec16# False (== t) t
+maskCmpWord8Ne !t = simdWord8MaskCore w8EqVec16# True  (/= t) t
+maskCmpWord8Le !t = simdWord8MaskCore w8LeVec16# False (<= t) t
+maskCmpWord8Gt !t = simdWord8MaskCore w8LeVec16# True  (>  t) t
+maskCmpWord8Ge !t = simdWord8MaskCore w8GeVec16# False (>= t) t
+maskCmpWord8Lt !t = simdWord8MaskCore w8GeVec16# True  (<  t) t
+
+cmpWord8Eq, cmpWord8Ne, cmpWord8Lt, cmpWord8Le, cmpWord8Gt, cmpWord8Ge
+  :: Word8 -> VP.Vector Word8 -> Mask
+cmpWord8Eq !t v = maskCmpWord8Eq t (maskTrue (VP.length v)) v
+cmpWord8Ne !t v = maskCmpWord8Ne t (maskTrue (VP.length v)) v
+cmpWord8Lt !t v = maskCmpWord8Lt t (maskTrue (VP.length v)) v
+cmpWord8Le !t v = maskCmpWord8Le t (maskTrue (VP.length v)) v
+cmpWord8Gt !t v = maskCmpWord8Gt t (maskTrue (VP.length v)) v
+cmpWord8Ge !t v = maskCmpWord8Ge t (maskTrue (VP.length v)) v
+
+--------------------------------------------------------------------------------
+-- 128-bit GHC SIMD (Word32X4#) Unsigned 32-Bit Column Comparisons -> Mask
+--
+-- Compares 4 Word32 lanes per 128-bit vector, narrows 16 lanes (4 vectors)
+-- into one Word8X16# match mask via shuffleWord8X16#, and packs 64 lanes into
+-- ONE Word64 bitmask word via w8Pack64#. Uses adaptive sparse fallback when a
+-- 64-row active word has <= 2 set bits (avoids loading 256 bytes for 1-2 rows).
+--------------------------------------------------------------------------------
+
+-- | 3 NEON instructions per 4 Word32s: eor, umin 1, sub 1 -> 0xFFFFFFFF / 0x00000000.
+{-# INLINE w32EqVec4# #-}
+w32EqVec4# :: Word32X4# -> Word32X4# -> Word32X4# -> Word32X4#
+w32EqVec4# vOne vTarget v =
+  let !d = xorWord32X4# v vTarget
+      !m = minWord32X4# d vOne
+  in minusWord32X4# m vOne
+
+{-# INLINE w32LeVec4# #-}
+w32LeVec4# :: Word32X4# -> Word32X4# -> Word32X4# -> Word32X4#
+w32LeVec4# vOne vTarget v =
+  w32EqVec4# vOne v (minWord32X4# v vTarget)
+
+{-# INLINE w32GeVec4# #-}
+w32GeVec4# :: Word32X4# -> Word32X4# -> Word32X4# -> Word32X4#
+w32GeVec4# vOne vTarget v =
+  w32EqVec4# vOne v (maxWord32X4# v vTarget)
+
+-- | Compare 16 consecutive Word32s (at element offset @elOff#@ inside @ba#@)
+-- and narrow their 16 x 0xFFFFFFFF/0x00000000 lanes into one Word8X16# mask.
+{-# INLINE w32Block16# #-}
+w32Block16#
+  :: (Word32X4# -> Word32X4# -> Word32X4# -> Word32X4#)
+  -> Word32X4#
+  -> Word32X4#
+  -> ByteArray#
+  -> Int#
+  -> Word8X16#
+w32Block16# vecCmp vOne vTarget ba# elOff# =
+  let !r0 = unsafeCoerce# (vecCmp vOne vTarget (indexWord32ArrayAsWord32X4# ba# elOff#))           :: Word8X16#
+      !r1 = unsafeCoerce# (vecCmp vOne vTarget (indexWord32ArrayAsWord32X4# ba# (elOff# +# 4#)))   :: Word8X16#
+      !r2 = unsafeCoerce# (vecCmp vOne vTarget (indexWord32ArrayAsWord32X4# ba# (elOff# +# 8#)))   :: Word8X16#
+      !r3 = unsafeCoerce# (vecCmp vOne vTarget (indexWord32ArrayAsWord32X4# ba# (elOff# +# 12#)))  :: Word8X16#
+      !p0 = shuffleWord8X16# r0 r1 (# 0#,4#,8#,12#, 16#,20#,24#,28#, 0#,0#,0#,0#, 0#,0#,0#,0# #)
+      !p1 = shuffleWord8X16# r2 r3 (# 0#,4#,8#,12#, 16#,20#,24#,28#, 0#,0#,0#,0#, 0#,0#,0#,0# #)
+  in shuffleWord8X16# p0 p1 (# 0#,1#,2#,3#,4#,5#,6#,7#, 16#,17#,18#,19#,20#,21#,22#,23# #)
+
+{-# INLINE simdWord32MaskCore #-}
+simdWord32MaskCore
+  :: (Word32X4# -> Word32X4# -> Word32X4# -> Word32X4#)
+  -> Bool
+  -> (Word32 -> Bool)
+  -> Word32
+  -> Mask
+  -> VP.Vector Word32
+  -> Mask
+simdWord32MaskCore vecCmp !invertOut scalarPred !(W32# t#) (Mask n activeWs) v@(VP.Vector (I# vOff#) (I# vLen#) (ByteArray ba#)) =
+  let !vOne     = broadcastWord32X4# (wordToWord32# 1##)
+      !vTarget  = broadcastWord32X4# t#
+      !vBitMask = packWord8X16#
+        (# wordToWord8# 0x01##, wordToWord8# 0x02##, wordToWord8# 0x04##, wordToWord8# 0x08##
+         , wordToWord8# 0x10##, wordToWord8# 0x20##, wordToWord8# 0x40##, wordToWord8# 0x80##
+         , wordToWord8# 0x01##, wordToWord8# 0x02##, wordToWord8# 0x04##, wordToWord8# 0x08##
+         , wordToWord8# 0x10##, wordToWord8# 0x20##, wordToWord8# 0x40##, wordToWord8# 0x80## #)
+      !effLen = min n (I# vLen#)
+      !nw     = VP.length activeWs
+  in Mask effLen $ VP.generate nw $ \wIdx ->
+       let !base@(I# base#) = wIdx `shiftL` 6
+           !w0              = VP.unsafeIndex activeWs wIdx
+       in if w0 == 0
+            then 0
+            else if base + 64 <= effLen && popCount w0 > 16
+              then
+                let !eo# = vOff# +# base#
+                    !b0  = w32Block16# vecCmp vOne vTarget ba# eo#
+                    !b1  = w32Block16# vecCmp vOne vTarget ba# (eo# +# 16#)
+                    !b2  = w32Block16# vecCmp vOne vTarget ba# (eo# +# 32#)
+                    !b3  = w32Block16# vecCmp vOne vTarget ba# (eo# +# 48#)
+                    !m64 = W64# (w8Pack64# vBitMask b0 b1 b2 b3)
+                in if invertOut then w0 .&. complement m64 else w0 .&. m64
+              else
+                let go !w !acc
+                      | w == 0    = acc
+                      | otherwise =
+                          let !bit = countTrailingZeros w
+                              !idx = base + bit
+                              !acc' = if idx < effLen && scalarPred (VP.unsafeIndex v idx)
+                                        then acc .|. (1 `shiftL` bit)
+                                        else acc
+                          in go (w .&. (w - 1)) acc'
+                in go w0 0
+
+maskCmpWord32Eq, maskCmpWord32Ne, maskCmpWord32Lt, maskCmpWord32Le, maskCmpWord32Gt, maskCmpWord32Ge
+  :: Word32 -> Mask -> VP.Vector Word32 -> Mask
+maskCmpWord32Eq !t = simdWord32MaskCore w32EqVec4# False (== t) t
+maskCmpWord32Ne !t = simdWord32MaskCore w32EqVec4# True  (/= t) t
+maskCmpWord32Le !t = simdWord32MaskCore w32LeVec4# False (<= t) t
+maskCmpWord32Gt !t = simdWord32MaskCore w32LeVec4# True  (>  t) t
+maskCmpWord32Ge !t = simdWord32MaskCore w32GeVec4# False (>= t) t
+maskCmpWord32Lt !t = simdWord32MaskCore w32GeVec4# True  (<  t) t
+
+cmpWord32Eq, cmpWord32Ne, cmpWord32Lt, cmpWord32Le, cmpWord32Gt, cmpWord32Ge
+  :: Word32 -> VP.Vector Word32 -> Mask
+cmpWord32Eq !t v = maskCmpWord32Eq t (maskTrue (VP.length v)) v
+cmpWord32Ne !t v = maskCmpWord32Ne t (maskTrue (VP.length v)) v
+cmpWord32Lt !t v = maskCmpWord32Lt t (maskTrue (VP.length v)) v
+cmpWord32Le !t v = maskCmpWord32Le t (maskTrue (VP.length v)) v
+cmpWord32Gt !t v = maskCmpWord32Gt t (maskTrue (VP.length v)) v
+cmpWord32Ge !t v = maskCmpWord32Ge t (maskTrue (VP.length v)) v
 
 {-# INLINE maskSumDouble #-}
 maskSumDouble :: Mask -> VP.Vector Double -> Double

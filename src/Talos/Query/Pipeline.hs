@@ -126,10 +126,12 @@ module Talos.Query.Pipeline
   , vectorInt64
   , vectorText
   , compressDouble
-    -- * Grouped aggregation ('by', 'byHash', 'countBy', 'GroupAgg')
+    -- * Grouped aggregation ('by', 'byHash', 'countBy', 'byWord8', 'countByWord8', 'GroupAgg')
   , by
   , byHash
   , countBy
+  , byWord8
+  , countByWord8
   , GroupAgg(..)
     -- * Streaming CSV & NDJSON emitters
   , OutCol(..)
@@ -148,7 +150,7 @@ import Control.Category (Category)
 import qualified Control.Category as Cat
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import Control.Monad.ST (RealWorld, runST, stToIO)
-import Data.Bits (countTrailingZeros, shiftL, (.&.), (.|.))
+import Data.Bits (countTrailingZeros, shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as LBS
@@ -178,8 +180,8 @@ import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 import System.IO (Handle)
 import Talos.Query.Batch
   ( BatchFrame(..), BatchSource(..), ColData(..), attachBatchMemo, batchHeaders
-  , csvRowRawCell, evalBoolMask, evalInt64MaskCaching, readColDouble
-  , readColInt64, readColText, zoomBatchFrame
+  , csvRowRawCell, evalBoolMask, evalInt64CmpMaskCaching, evalInt64MaskCaching
+  , readColDouble, readColInt64, readColText, zoomBatchFrame
   )
 import Talos.Query.Config
   ( ColProjection(..), Parallelism(..), StageMeta(..), StepFlow(..) )
@@ -187,7 +189,7 @@ import Talos.Query.Error (QueryError(..))
 import Talos.Query.Expr
   ( ColExprType(..), Expr(..), MaskExpr, directColName
   , evalDouble, evalInt64, evalMask, evalOptDouble, evalOptInt64, evalOptText
-  , evalText, exprCols, runBoolOnBoxed, runSingleBatchBoolScan
+  , evalText, evalWord8, exprCols, runBoolOnBoxed, runSingleBatchBoolScan
   , runSingleBatchDoubleScan, runSingleBatchPrimScan, runSingleBatchSegBoolScan
   , runSingleBatchSegPrimScan
   )
@@ -547,6 +549,12 @@ keep me = Stage (StageMeta ParallelFilter (NeedCols (exprCols me))) () $ \() bf 
   if maskNone (bfActive bf)
     then Right ((), bf, Continue)
     else case me of
+      MCmpInt64Lit (EColInt64 name) op v -> do
+        (m, mv) <- evalInt64CmpMaskCaching name op v bf
+        let !der' = case mv of
+                      Just vec -> HM.insert name (ColInt64 vec) (bfDerived bf)
+                      Nothing  -> bfDerived bf
+        Right ((), bf { bfActive = maskAnd (bfActive bf) m, bfDerived = der' }, Continue)
       MPredInt64 (EColInt64 name) p -> do
         (m, mv) <- evalInt64MaskCaching name p bf
         let !der' = case mv of
@@ -1502,6 +1510,227 @@ computeBatchGroupsShort keyExpr bf = case (keyExpr, bfSource bf) of
 countBy :: Expr s T.Text -> Sink s (M.Map T.Text Int)
 countBy keyExpr = by keyExpr count
 
+--------------------------------------------------------------------------------
+-- Dense 256-slot Word8 Grouping ('byWord8' & 'countByWord8') — zero hashing!
+--------------------------------------------------------------------------------
+
+data CountW8State
+  = CW8Empty
+  | CW8Live   !(VPM.IOVector Int)
+  | CW8Frozen !(VP.Vector Int)
+
+-- | Ultra-fast dense 256-slot frequency table over a 'Word8' column (zero
+-- hashing, zero 'T.Text' allocation, >1B rows/sec).
+countByWord8 :: Expr s Word8 -> Sink s (M.Map Word8 Int)
+countByWord8 keyExpr =
+  let !allCols = NeedCols (exprCols keyExpr)
+      stepBatch !st bf
+        | maskNone (bfActive bf) = Right st
+        | otherwise = case evalWord8 keyExpr bf of
+            Left err -> Left err
+            Right tags -> unsafeDupablePerformIO $ do
+              mv <- case st of
+                CW8Live m   -> pure m
+                CW8Empty    -> VPM.replicate 256 (0 :: Int)
+                CW8Frozen v -> VP.thaw v
+              let !(Mask _ ws) = bfActive bf
+                  !nw = VP.length ws
+                  goW !wIdx
+                    | wIdx >= nw = pure ()
+                    | otherwise  =
+                        let !base = wIdx `shiftL` 6
+                            !w0   = VP.unsafeIndex ws wIdx
+                        in if w0 == 0
+                             then goW (wIdx + 1)
+                             else if w0 == maxBound
+                               then
+                                 let goD !bit
+                                       | bit >= 64 = goW (wIdx + 1)
+                                       | otherwise = do
+                                           let !g = fromIntegral (VP.unsafeIndex tags (base + bit))
+                                           !c <- VPM.unsafeRead mv g
+                                           VPM.unsafeWrite mv g (c + 1)
+                                           goD (bit + 1)
+                                 in goD 0
+                               else
+                                 let goB !w
+                                       | w == 0    = goW (wIdx + 1)
+                                       | otherwise = do
+                                           let !bit = countTrailingZeros w
+                                               !g   = fromIntegral (VP.unsafeIndex tags (base + bit))
+                                           !c <- VPM.unsafeRead mv g
+                                           VPM.unsafeWrite mv g (c + 1)
+                                           goB (w .&. (w - 1))
+                                 in goB w0
+              goW 0
+              pure (Right (CW8Live mv))
+
+      freezeCW8 CW8Empty      = VP.replicate 256 0
+      freezeCW8 (CW8Frozen v) = v
+      freezeCW8 (CW8Live mv)  = unsafeDupablePerformIO (VP.freeze mv)
+
+      mergeCW8 CW8Empty b = b
+      mergeCW8 a CW8Empty = a
+      mergeCW8 a b        = CW8Frozen (VP.zipWith (+) (freezeCW8 a) (freezeCW8 b))
+
+      doneCW8 CW8Empty = M.empty
+      doneCW8 st =
+        let !v = freezeCW8 st
+        in M.fromAscList
+             [ (fromIntegral i, c)
+             | i <- [0 :: Int .. 255]
+             , let !c = VP.unsafeIndex v i
+             , c > 0
+             ]
+  in Sink CW8Empty stepBatch mergeCW8 doneCW8 Nothing allCols
+
+data ByW8State mstate gacc
+  = ByW8Empty
+  | ByW8Live   !(VPM.IOVector Word64) !mstate
+  | ByW8Merged !(M.Map Word8 gacc)
+
+-- | Dense 256-slot grouped aggregation over a 'Word8' column. Feeds directly
+-- into @talos-query@'s unified 'GroupAgg' kernels ('count', 'mean', 'stdDev',
+-- 'split', '↓', '&&&', etc.) with zero hashing and zero 'T.Text' overhead.
+byWord8 :: Expr s Word8 -> Sink s r -> Sink s (M.Map Word8 r)
+byWord8 keyExpr (Sink a0 stepS mergeS doneS mGA skCols) =
+  let !allCols = NeedCols (exprCols keyExpr) <> skCols
+  in case mGA of
+    Just (GroupAgg mkState ensState stepState snapState mergeG doneG) ->
+      Sink ByW8Empty stepBatch mergeBy doneBy Nothing allCols
+      where
+        stepBatch !st bf
+          | maskNone (bfActive bf) = Right st
+          | otherwise = case evalWord8 keyExpr bf of
+              Left err   -> Left err
+              Right tags -> unsafeDupablePerformIO $ do
+                (!seen, !ms) <- case st of
+                  ByW8Live s m -> pure (s, m)
+                  ByW8Empty    -> do
+                    s <- VPM.replicate 4 (0 :: Word64)
+                    m <- mkState
+                    ensState m 256
+                    pure (s, m)
+                  ByW8Merged _ -> error "byWord8: stepBatch called after merge"
+                let !(Mask n ws) = bfActive bf
+                    !nw = VP.length ws
+                gidsM <- VPM.unsafeNew n
+                let fillW !wIdx
+                      | wIdx >= nw = pure ()
+                      | otherwise  =
+                          let !base = wIdx `shiftL` 6
+                              !w0   = VP.unsafeIndex ws wIdx
+                          in if w0 == 0
+                               then fillW (wIdx + 1)
+                               else if w0 == maxBound
+                                 then
+                                   let fillD !bit
+                                         | bit >= 64 = fillW (wIdx + 1)
+                                         | otherwise = do
+                                             let !idx = base + bit
+                                                 !g   = fromIntegral (VP.unsafeIndex tags idx) :: Int
+                                                 !sw  = g `shiftR` 6
+                                                 !sb  = g .&. 63
+                                             VPM.unsafeWrite gidsM idx g
+                                             !oldS <- VPM.unsafeRead seen sw
+                                             VPM.unsafeWrite seen sw (oldS .|. (1 `shiftL` sb))
+                                             fillD (bit + 1)
+                                   in fillD 0
+                                 else
+                                   let fillB !w
+                                         | w == 0    = fillW (wIdx + 1)
+                                         | otherwise = do
+                                             let !bit = countTrailingZeros w
+                                                 !idx = base + bit
+                                                 !g   = fromIntegral (VP.unsafeIndex tags idx) :: Int
+                                                 !sw  = g `shiftR` 6
+                                                 !sb  = g .&. 63
+                                             VPM.unsafeWrite gidsM idx g
+                                             !oldS <- VPM.unsafeRead seen sw
+                                             VPM.unsafeWrite seen sw (oldS .|. (1 `shiftL` sb))
+                                             fillB (w .&. (w - 1))
+                                   in fillB w0
+                fillW 0
+                gidsVec <- VP.unsafeFreeze gidsM
+                let !bfM = case bfMemo bf of
+                             Just _  -> bf
+                             Nothing -> attachBatchMemo bf
+                eRes <- stepState ms bfM 256 gidsVec
+                pure $ case eRes of
+                  Left err -> Left err
+                  Right () -> Right (ByW8Live seen ms)
+
+        snapLiveToMap seen ms = unsafeDupablePerformIO $ do
+          vs <- snapState ms 256
+          s0 <- VPM.unsafeRead seen 0
+          s1 <- VPM.unsafeRead seen 1
+          s2 <- VPM.unsafeRead seen 2
+          s3 <- VPM.unsafeRead seen 3
+          let extractW !baseG !w0 !acc = go w0 acc
+                where
+                  go 0 !a = a
+                  go !w !a =
+                    let !bit = countTrailingZeros w
+                        !g   = baseG + bit
+                    in go (w .&. (w - 1)) ((fromIntegral g :: Word8, V.unsafeIndex vs g) : a)
+              !pairs = reverse (extractW 192 s3 (extractW 128 s2 (extractW 64 s1 (extractW 0 s0 []))))
+          pure (M.fromAscList pairs)
+
+        mergeBy ByW8Empty b = b
+        mergeBy a ByW8Empty = a
+        mergeBy (ByW8Merged mA) (ByW8Merged mB) = ByW8Merged (M.unionWith mergeG mA mB)
+        mergeBy (ByW8Merged mA) (ByW8Live sB mB) = ByW8Merged (M.unionWith mergeG mA (snapLiveToMap sB mB))
+        mergeBy (ByW8Live sA mA) (ByW8Merged mB) = ByW8Merged (M.unionWith mergeG (snapLiveToMap sA mA) mB)
+        mergeBy (ByW8Live sA mA) (ByW8Live sB mB) =
+          ByW8Merged (M.unionWith mergeG (snapLiveToMap sA mA) (snapLiveToMap sB mB))
+
+        doneBy ByW8Empty        = M.empty
+        doneBy (ByW8Merged m)   = M.map doneG m
+        doneBy (ByW8Live s m)   = M.map doneG (snapLiveToMap s m)
+
+    Nothing ->
+      Sink M.empty stepFallback (M.unionWith mergeS) (M.map doneS) Nothing allCols
+      where
+        stepFallback !accMap bf
+          | maskNone (bfActive bf) = Right accMap
+          | otherwise = case evalWord8 keyExpr bf of
+              Left err   -> Left err
+              Right tags ->
+                let !(Mask n ws) = bfActive bf
+                    !nw = VP.length ws
+                    (!seenList, !gMasks) = runST $ do
+                      mSeen <- VPM.replicate 256 (0 :: Int)
+                      mIds  <- VPM.unsafeNew n
+                      let goW !wIdx
+                            | wIdx >= nw = pure ()
+                            | otherwise  =
+                                let !base = wIdx `shiftL` 6
+                                    !w0   = VP.unsafeIndex ws wIdx
+                                    goB !w
+                                      | w == 0    = goW (wIdx + 1)
+                                      | otherwise = do
+                                          let !bit = countTrailingZeros w
+                                              !idx = base + bit
+                                              !g   = fromIntegral (VP.unsafeIndex tags idx) :: Int
+                                          VPM.unsafeWrite mIds idx g
+                                          VPM.unsafeWrite mSeen g 1
+                                          goB (w .&. (w - 1))
+                                in goB w0
+                      goW 0
+                      gVec <- VP.unsafeFreeze mIds
+                      let !ms = splitGroupMasks (bfActive bf) 256 gVec
+                      present <- V.generateM 256 (VPM.unsafeRead mSeen)
+                      let ks = [i | i <- [0 .. 255], V.unsafeIndex present i /= 0]
+                      pure (ks, ms)
+                    go !m [] = Right m
+                    go !m (g : rest) = do
+                      let !k   = fromIntegral g :: Word8
+                          !gm  = V.unsafeIndex gMasks g
+                          !cur = M.findWithDefault a0 k m
+                      !cur' <- stepS cur (bf { bfActive = gm })
+                      go (M.insert k cur' m) rest
+                in go accMap seenList
+
 -- Built-in persistent vectorized GroupAgg kernels
 
 data GrowPrim a = GrowPrim !(IORef (VPM.IOVector a)) !a
@@ -2366,6 +2595,8 @@ renderColDataCell :: Int -> ColData -> BB.Builder
 renderColDataCell idx cd = case cd of
   ColDouble v      -> CEnc.encodeField COpts.defaultCsvOptions (VP.unsafeIndex v idx)
   ColInt64 v       -> CEnc.encodeField COpts.defaultCsvOptions (VP.unsafeIndex v idx)
+  ColWord8 v       -> BB.word8Dec (VP.unsafeIndex v idx)
+  ColWord32 v      -> BB.word32Dec (VP.unsafeIndex v idx)
   ColText v        -> CEnc.encodeField COpts.defaultCsvOptions (V.unsafeIndex v idx)
   ColBool m        -> CEnc.encodeField COpts.defaultCsvOptions (maskTest m idx)
   ColOptDouble v m -> if maskTest m idx then CEnc.encodeField COpts.defaultCsvOptions (VP.unsafeIndex v idx) else mempty

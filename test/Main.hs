@@ -12,6 +12,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Csv as Cassava
+import qualified Data.HashMap.Strict as HM
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sortBy)
 import qualified Data.Map.Strict as M
@@ -19,6 +20,7 @@ import Data.Ord (Down(..))
 import qualified Data.Text as T
 import qualified Data.Vector as V
 import qualified Data.Vector.Primitive as VP
+import Data.Word (Word8, Word32)
 import Hedgehog hiding (diff)
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
@@ -786,11 +788,97 @@ unitTests = testGroup "Unit Tests (v2 DSL: Scans, Split, Masked Setters, Joins, 
         Right _ -> assertBool "expected error on unclosed quote" False
   ]
 
+-- | Property: 128-bit Word8X16# SIMD comparisons match scalar oracle across
+-- arbitrary slice offsets, lengths (including partial tails), and active masks!
+prop_word8SimdMatchesOracle :: Property
+prop_word8SimdMatchesOracle = withTests 200 $ property $ do
+  off  <- forAll $ Gen.int (Range.linear 0 37)
+  len  <- forAll $ Gen.int (Range.linear 0 320)
+  raw  <- forAll $ Gen.list (Range.singleton (off + len)) (Gen.word8 Range.constantBounded)
+  actL <- forAll $ Gen.list (Range.singleton len) Gen.bool
+  tgt  <- forAll $ Gen.word8 Range.constantBounded
+  let fullV = VP.fromList raw
+      v     = VP.slice off len fullV
+      xs    = VP.toList v
+      actM  = maskFromList actL
+      oracle f = zipWith (\a x -> a && f x tgt) actL xs
+  maskToList (maskCmpWord8Eq tgt actM v) === oracle (==)
+  maskToList (maskCmpWord8Ne tgt actM v) === oracle (/=)
+  maskToList (maskCmpWord8Lt tgt actM v) === oracle (<)
+  maskToList (maskCmpWord8Le tgt actM v) === oracle (<=)
+  maskToList (maskCmpWord8Gt tgt actM v) === oracle (>)
+  maskToList (maskCmpWord8Ge tgt actM v) === oracle (>=)
+  -- Also verify end-to-end ColWord8 MemBatchSource query path!
+  let bf = (mkBatchFrame len (MemBatchSource ["tag"] (HM.singleton "tag" (ColWord8 v))))
+             { bfActive = actM }
+      q :: Query '[ "tag" ::: Word8 ] (Int, Int)
+      q = from @'[ "tag" ::: Word8 ]
+            ≫ (countWhere (#tag .== lit tgt) &&& countWhere (#tag .<= lit tgt))
+  runMem q [bf] === Right (length (filter id (oracle (==))), length (filter id (oracle (<=))))
+
+-- | Property: 128-bit Word32X4# SIMD comparisons (with adaptive sparse/SIMD
+-- dispatch) & ColWord32 match scalar oracle across arbitrary slices & masks!
+prop_word32SimdMatchesOracle :: Property
+prop_word32SimdMatchesOracle = withTests 200 $ property $ do
+  off  <- forAll $ Gen.int (Range.linear 0 19)
+  len  <- forAll $ Gen.int (Range.linear 0 260)
+  raw  <- forAll $ Gen.list (Range.singleton (off + len)) (Gen.word32 Range.constantBounded)
+  actL <- forAll $ Gen.list (Range.singleton len) Gen.bool
+  tgt  <- forAll $ Gen.word32 Range.constantBounded
+  let fullV = VP.fromList raw
+      v     = VP.slice off len fullV
+      xs    = VP.toList v
+      actM  = maskFromList actL
+      oracle f = zipWith (\a x -> a && f x tgt) actL xs
+  maskToList (maskCmpWord32Eq tgt actM v) === oracle (==)
+  maskToList (maskCmpWord32Ne tgt actM v) === oracle (/=)
+  maskToList (maskCmpWord32Lt tgt actM v) === oracle (<)
+  maskToList (maskCmpWord32Le tgt actM v) === oracle (<=)
+  maskToList (maskCmpWord32Gt tgt actM v) === oracle (>)
+  maskToList (maskCmpWord32Ge tgt actM v) === oracle (>=)
+  let bf = (mkBatchFrame len (MemBatchSource ["aux"] (HM.singleton "aux" (ColWord32 v))))
+             { bfActive = actM }
+      q :: Query '[ "aux" ::: Word32 ] (Int, Int)
+      q = from @'[ "aux" ::: Word32 ]
+            ≫ (countWhere (#aux .== lit tgt) &&& countWhere (#aux .>= lit tgt))
+  runMem q [bf] === Right (length (filter id (oracle (==))), length (filter id (oracle (>=))))
+
+-- | Property: dense 256-slot countByWord8 & byWord8 (with split & GroupAgg)
+-- match Haskell reference Map oracle across multiple batches & active masks!
+prop_byWord8MatchesOracle :: Property
+prop_byWord8MatchesOracle = withTests 150 $ property $ do
+  n1 <- forAll $ Gen.int (Range.linear 0 150)
+  n2 <- forAll $ Gen.int (Range.linear 0 150)
+  let mkRows n = do
+        ts  <- Gen.list (Range.singleton n) (Gen.word8 (Range.linear 0 255))
+        ars <- Gen.list (Range.singleton n) (Gen.word8 (Range.linear 0 3))
+        bs  <- Gen.list (Range.singleton n) Gen.bool
+        pure (ts, ars, bs)
+  (t1, a1, b1) <- forAll (mkRows n1)
+  (t2, a2, b2) <- forAll (mkRows n2)
+  let mkBf ts ars bs =
+        let len = length ts
+            cols = HM.fromList [("tag", ColWord8 (VP.fromList ts)), ("arity", ColWord8 (VP.fromList ars))]
+        in (mkBatchFrame len (MemBatchSource ["tag", "arity"] cols)) { bfActive = maskFromList bs }
+      bfs = [mkBf t1 a1 b1, mkBf t2 a2 b2]
+      live = [(t, a) | (t, a, True) <- zip3 (t1 ++ t2) (a1 ++ a2) (b1 ++ b2)]
+      refCounts = foldl' (\m (t, _) -> M.insertWith (+) t 1 m) M.empty live
+      refSplit  = foldl' (\m (t, a) -> M.insertWith (\(x1,y1) (x2,y2) -> (x1+x2, y1+y2)) t (if a == 0 then (1,0) else (0,1)) m) M.empty live
+      qCnt :: Query '[ "tag" ::: Word8, "arity" ::: Word8 ] (M.Map Word8 Int)
+      qCnt = from @'[ "tag" ::: Word8, "arity" ::: Word8 ] ≫ countByWord8 #tag
+      qSpl :: Query '[ "tag" ::: Word8, "arity" ::: Word8 ] (M.Map Word8 (Int, Int))
+      qSpl = from @'[ "tag" ::: Word8, "arity" ::: Word8 ] ≫ byWord8 #tag (split (#arity .== lit 0) count)
+  runMem qCnt bfs === Right refCounts
+  runMem qSpl bfs === Right refSplit
+
 main :: IO ()
 main = defaultMain $ testGroup "talos-query v2 test suite"
   [ testGroup "Hedgehog Bitmask & Cross-Format Properties"
       [ testProperty "Bitmask Boolean lattice (∧/∨/∖/neg) & APL where (⍸) laws" prop_maskBooleanLaws
       , testProperty "Bitmask compress (/) & masked sum/dot reductions match oracle" prop_maskCompressAndReductions
+      , testProperty "Word8X16# 128-bit SIMD byte comparisons & ColWord8 match oracle" prop_word8SimdMatchesOracle
+      , testProperty "Word32X4# 128-bit SIMD uint32 comparisons & ColWord32 match oracle" prop_word32SimdMatchesOracle
+      , testProperty "Dense 256-slot countByWord8 & byWord8 (GroupAgg + split) match oracle" prop_byWord8MatchesOracle
       , testProperty "Unified CSV == NDJSON == Haskell reference oracle" prop_csvNdjsonAndOracleAgree
       , testProperty "Multi-core parallel CSV matches sequential exactly" prop_parallelMatchesSequential
       , testProperty "RunConfig projected SIMD fast path matches full RFC 4180 across batch sizes" prop_fastProjMatchesFullConfig

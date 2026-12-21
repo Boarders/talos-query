@@ -37,6 +37,8 @@ module Talos.Query.Batch
     -- * Masked column extraction (late materialization — only active bits!)
   , readColDouble
   , readColInt64
+  , readColWord8
+  , readColWord32
   , readColText
   , readColBool
   , readColOptDouble
@@ -47,13 +49,27 @@ module Talos.Query.Batch
   , readJsonPathText
   , readJsonPathBool
     -- * Fast raw-byte predicate -> Mask evaluation (zero Text allocation!)
+  , CmpOp(..)
   , evalEqTextMask
   , evalInTextMask
   , evalPrefixTextMask
   , evalNonEmptyMask
   , evalInt64Mask
   , evalInt64MaskCaching
+  , evalInt64CmpMask
+  , evalInt64CmpMaskCaching
+  , evalInt64VecCmp
+  , evalInt64BinCmp
   , evalDoubleMask
+  , evalDoubleCmpMask
+  , evalDoubleVecCmp
+  , evalDoubleBinCmp
+  , evalWord8CmpMask
+  , evalWord8VecCmp
+  , evalWord8BinCmp
+  , evalWord32CmpMask
+  , evalWord32VecCmp
+  , evalWord32BinCmp
   , evalBoolMask
     -- * Raw CSV cell formatting (for zero-copy pass-through setters!)
   , csvRowRawCell
@@ -86,8 +102,11 @@ import qualified Data.Talos.Csv.OnDemand as COD
 import qualified Data.Talos.Csv.Options as COpts
 import Talos.Query.Error (QueryError(..))
 import Talos.Query.Mask
-  ( Mask(..), cmpDoubleEq, cmpInt64Eq, maskAnd, maskFalse, maskNot, maskTrue
-  , maskTest, wordCountFor
+  ( Mask(..), cmpDoubleEq, cmpInt64Eq, maskAnd, maskCmpWord8Eq, maskCmpWord8Ge
+  , maskCmpWord8Gt, maskCmpWord8Le, maskCmpWord8Lt, maskCmpWord8Ne
+  , maskCmpWord32Eq, maskCmpWord32Ge, maskCmpWord32Gt, maskCmpWord32Le
+  , maskCmpWord32Lt, maskCmpWord32Ne, maskFalse, maskNot, maskTest, maskTrue
+  , wordCountFor
   )
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -95,7 +114,7 @@ import qualified Data.Vector as V
 import qualified Data.Vector.Mutable as VM
 import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Primitive.Mutable as VPM
-import Data.Word (Word64)
+import Data.Word (Word8, Word32, Word64)
 import GHC.Exts
 import GHC.Int (Int32(..), Int64(..))
 import Talos.Query.FastCsv
@@ -112,6 +131,8 @@ defaultBatchSize = 4096
 data ColData
   = ColDouble    !(VP.Vector Double)
   | ColInt64     !(VP.Vector Int64)
+  | ColWord8     !(VP.Vector Word8)
+  | ColWord32    !(VP.Vector Word32)
   | ColText      !(V.Vector T.Text)
   | ColBool      !Mask
   | ColOptDouble !(VP.Vector Double) !Mask -- ^ Arrow-style values + validity bitmap
@@ -894,18 +915,34 @@ evalBoolMask colName bf =
         Just (ColBool m) -> Right (maskAnd (bfActive bf) m)
         Just _           -> Left (TypeMismatch colName "Expected Bool column")
 
+{-# INLINE evalTextVecMask #-}
 evalTextVecMask :: (T.Text -> Bool) -> Mask -> V.Vector T.Text -> Mask
 evalTextVecMask p (Mask n activeWs) tv =
   Mask n $ VP.generate (VP.length activeWs) $ \wIdx ->
     let !base = wIdx `shiftL` 6
         !w0   = VP.unsafeIndex activeWs wIdx
-        go !w !acc
-          | w == 0    = acc
-          | otherwise =
-              let !bit = countTrailingZeros w
-                  !acc' = if p (V.unsafeIndex tv (base + bit)) then acc .|. (1 `shiftL` bit) else acc
-              in go (w .&. (w - 1)) acc'
-    in go w0 0
+    in if w0 == 0
+         then 0
+         else if w0 == maxBound
+           then
+             let goDense !bit !acc
+                   | bit >= 64 = acc
+                   | otherwise =
+                       let !b = if p (V.unsafeIndex tv (base + bit))
+                                  then (1 :: Word64) `shiftL` bit
+                                  else 0
+                       in goDense (bit + 1) (acc .|. b)
+             in goDense 0 0
+           else
+             let go !w !acc
+                   | w == 0    = acc
+                   | otherwise =
+                       let !bit = countTrailingZeros w
+                           !acc' = if p (V.unsafeIndex tv (base + bit))
+                                     then acc .|. (1 `shiftL` bit)
+                                     else acc
+                       in go (w .&. (w - 1)) acc'
+             in go w0 0
 
 evalOptTextVecMask :: (T.Text -> Bool) -> Mask -> V.Vector (Maybe T.Text) -> Mask
 evalOptTextVecMask p (Mask n activeWs) tv =
@@ -937,6 +974,280 @@ evalMaybeVecMask (Mask n activeWs) tv =
                             Nothing -> acc
               in go (w .&. (w - 1)) acc'
     in go w0 0
+
+-- | Structured scalar comparison operator for specialized zero-closure
+-- vectorized filtering on 'MemBatchSource' and materialized columns.
+data CmpOp = CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe
+  deriving (Show, Eq)
+
+{-# INLINE evalPrimVecMaskFast #-}
+evalPrimVecMaskFast :: VP.Prim a => (a -> Bool) -> Mask -> VP.Vector a -> Mask
+evalPrimVecMaskFast p (Mask n activeWs) v =
+  Mask n $ VP.generate (VP.length activeWs) $ \wIdx ->
+    let !base = wIdx `shiftL` 6
+        !w0   = VP.unsafeIndex activeWs wIdx
+    in if w0 == 0
+         then 0
+         else if w0 == maxBound
+           then
+             let goDense !bit !acc
+                   | bit >= 64 = acc
+                   | otherwise =
+                       let !b = if p (VP.unsafeIndex v (base + bit))
+                                  then (1 :: Word64) `shiftL` bit
+                                  else 0
+                       in goDense (bit + 1) (acc .|. b)
+             in goDense 0 0
+           else
+             let go !w !acc
+                   | w == 0    = acc
+                   | otherwise =
+                       let !bit = countTrailingZeros w
+                           !acc' = if p (VP.unsafeIndex v (base + bit))
+                                     then acc .|. (1 `shiftL` bit)
+                                     else acc
+                       in go (w .&. (w - 1)) acc'
+             in go w0 0
+
+-- | Specialized zero-closure 'Int64' vector comparison against a scalar literal.
+evalInt64VecCmp :: CmpOp -> Int64 -> Mask -> VP.Vector Int64 -> Mask
+evalInt64VecCmp op !t m v = case op of
+  CmpEq -> evalPrimVecMaskFast (== t) m v
+  CmpNe -> evalPrimVecMaskFast (/= t) m v
+  CmpLt -> evalPrimVecMaskFast (<  t) m v
+  CmpLe -> evalPrimVecMaskFast (<= t) m v
+  CmpGt -> evalPrimVecMaskFast (>  t) m v
+  CmpGe -> evalPrimVecMaskFast (>= t) m v
+
+-- | Specialized zero-closure 'Double' vector comparison against a scalar literal.
+evalDoubleVecCmp :: CmpOp -> Double -> Mask -> VP.Vector Double -> Mask
+evalDoubleVecCmp op !t m v = case op of
+  CmpEq -> evalPrimVecMaskFast (== t) m v
+  CmpNe -> evalPrimVecMaskFast (/= t) m v
+  CmpLt -> evalPrimVecMaskFast (<  t) m v
+  CmpLe -> evalPrimVecMaskFast (<= t) m v
+  CmpGt -> evalPrimVecMaskFast (>  t) m v
+  CmpGe -> evalPrimVecMaskFast (>= t) m v
+
+-- | 128-bit GHC SIMD ('Word8X16#') byte-column comparison against a scalar literal.
+evalWord8VecCmp :: CmpOp -> Word8 -> Mask -> VP.Vector Word8 -> Mask
+evalWord8VecCmp op !t m v = case op of
+  CmpEq -> maskCmpWord8Eq t m v
+  CmpNe -> maskCmpWord8Ne t m v
+  CmpLt -> maskCmpWord8Lt t m v
+  CmpLe -> maskCmpWord8Le t m v
+  CmpGt -> maskCmpWord8Gt t m v
+  CmpGe -> maskCmpWord8Ge t m v
+
+-- | Specialized zero-closure column-vs-column comparison for primitive vectors.
+{-# INLINE evalBinPrimVecMaskFast #-}
+evalBinPrimVecMaskFast :: VP.Prim a => (a -> a -> Bool) -> Mask -> VP.Vector a -> VP.Vector a -> Mask
+evalBinPrimVecMaskFast p (Mask n activeWs) v1 v2 =
+  Mask n $ VP.generate (VP.length activeWs) $ \wIdx ->
+    let !base = wIdx `shiftL` 6
+        !w0   = VP.unsafeIndex activeWs wIdx
+    in if w0 == 0
+         then 0
+         else if w0 == maxBound
+           then
+             let goDense !bit !acc
+                   | bit >= 64 = acc
+                   | otherwise =
+                       let !idx = base + bit
+                           !b   = if p (VP.unsafeIndex v1 idx) (VP.unsafeIndex v2 idx)
+                                    then (1 :: Word64) `shiftL` bit
+                                    else 0
+                       in goDense (bit + 1) (acc .|. b)
+             in goDense 0 0
+           else
+             let go !w !acc
+                   | w == 0    = acc
+                   | otherwise =
+                       let !bit = countTrailingZeros w
+                           !idx = base + bit
+                           !acc' = if p (VP.unsafeIndex v1 idx) (VP.unsafeIndex v2 idx)
+                                     then acc .|. (1 `shiftL` bit)
+                                     else acc
+                       in go (w .&. (w - 1)) acc'
+             in go w0 0
+
+evalInt64BinCmp :: CmpOp -> Mask -> VP.Vector Int64 -> VP.Vector Int64 -> Mask
+evalInt64BinCmp op m v1 v2 = case op of
+  CmpEq -> evalBinPrimVecMaskFast (==) m v1 v2
+  CmpNe -> evalBinPrimVecMaskFast (/=) m v1 v2
+  CmpLt -> evalBinPrimVecMaskFast (<)  m v1 v2
+  CmpLe -> evalBinPrimVecMaskFast (<=) m v1 v2
+  CmpGt -> evalBinPrimVecMaskFast (>)  m v1 v2
+  CmpGe -> evalBinPrimVecMaskFast (>=) m v1 v2
+
+evalDoubleBinCmp :: CmpOp -> Mask -> VP.Vector Double -> VP.Vector Double -> Mask
+evalDoubleBinCmp op m v1 v2 = case op of
+  CmpEq -> evalBinPrimVecMaskFast (==) m v1 v2
+  CmpNe -> evalBinPrimVecMaskFast (/=) m v1 v2
+  CmpLt -> evalBinPrimVecMaskFast (<)  m v1 v2
+  CmpLe -> evalBinPrimVecMaskFast (<=) m v1 v2
+  CmpGt -> evalBinPrimVecMaskFast (>)  m v1 v2
+  CmpGe -> evalBinPrimVecMaskFast (>=) m v1 v2
+
+evalWord8BinCmp :: CmpOp -> Mask -> VP.Vector Word8 -> VP.Vector Word8 -> Mask
+evalWord8BinCmp op m v1 v2 = case op of
+  CmpEq -> evalBinPrimVecMaskFast (==) m v1 v2
+  CmpNe -> evalBinPrimVecMaskFast (/=) m v1 v2
+  CmpLt -> evalBinPrimVecMaskFast (<)  m v1 v2
+  CmpLe -> evalBinPrimVecMaskFast (<=) m v1 v2
+  CmpGt -> evalBinPrimVecMaskFast (>)  m v1 v2
+  CmpGe -> evalBinPrimVecMaskFast (>=) m v1 v2
+
+-- | 128-bit GHC SIMD ('Word32X4#') unsigned 32-bit column comparison.
+evalWord32VecCmp :: CmpOp -> Word32 -> Mask -> VP.Vector Word32 -> Mask
+evalWord32VecCmp op !t m v = case op of
+  CmpEq -> maskCmpWord32Eq t m v
+  CmpNe -> maskCmpWord32Ne t m v
+  CmpLt -> maskCmpWord32Lt t m v
+  CmpLe -> maskCmpWord32Le t m v
+  CmpGt -> maskCmpWord32Gt t m v
+  CmpGe -> maskCmpWord32Ge t m v
+
+evalWord32BinCmp :: CmpOp -> Mask -> VP.Vector Word32 -> VP.Vector Word32 -> Mask
+evalWord32BinCmp op m v1 v2 = case op of
+  CmpEq -> evalBinPrimVecMaskFast (==) m v1 v2
+  CmpNe -> evalBinPrimVecMaskFast (/=) m v1 v2
+  CmpLt -> evalBinPrimVecMaskFast (<)  m v1 v2
+  CmpLe -> evalBinPrimVecMaskFast (<=) m v1 v2
+  CmpGt -> evalBinPrimVecMaskFast (>)  m v1 v2
+  CmpGe -> evalBinPrimVecMaskFast (>=) m v1 v2
+
+-- | 128-bit SIMD 'Word32' column comparison mask evaluation.
+evalWord32CmpMask :: T.Text -> CmpOp -> Word32 -> BatchFrame -> Either QueryError Mask
+evalWord32CmpMask colName op !t bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColWord32 v) -> Right (evalWord32VecCmp op t (bfActive bf) v)
+    Just _             -> Left (TypeMismatch colName "Expected Word32 column")
+    Nothing -> case bfSource bf of
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing            -> Left (MissingField colName)
+        Just (ColWord32 v) -> Right (evalWord32VecCmp op t (bfActive bf) v)
+        Just _             -> Left (TypeMismatch colName "Expected Word32 column")
+      _ -> Left (TypeMismatch colName "Word32 columns are supported on MemBatchSource / derived columns")
+
+-- | Read a dense 'Word32' column from a 'BatchFrame'.
+readColWord32 :: T.Text -> BatchFrame -> Either QueryError (VP.Vector Word32)
+readColWord32 colName bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColWord32 v) -> Right v
+    Just _             -> Left (TypeMismatch colName "Expected Word32 column")
+    Nothing -> case bfSource bf of
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing            -> Left (MissingField colName)
+        Just (ColWord32 v) -> Right v
+        Just _             -> Left (TypeMismatch colName "Expected Word32 column")
+      _ -> Left (TypeMismatch colName "Word32 columns are supported on MemBatchSource / derived columns")
+
+-- | 128-bit SIMD 'Word8' column comparison mask evaluation.
+evalWord8CmpMask :: T.Text -> CmpOp -> Word8 -> BatchFrame -> Either QueryError Mask
+evalWord8CmpMask colName op !t bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColWord8 v) -> Right (evalWord8VecCmp op t (bfActive bf) v)
+    Just _            -> Left (TypeMismatch colName "Expected Word8 column")
+    Nothing -> case bfSource bf of
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing           -> Left (MissingField colName)
+        Just (ColWord8 v) -> Right (evalWord8VecCmp op t (bfActive bf) v)
+        Just _            -> Left (TypeMismatch colName "Expected Word8 column")
+      _ -> Left (TypeMismatch colName "Word8 columns are supported on MemBatchSource / derived columns")
+
+-- | Read a dense 'Word8' column from a 'BatchFrame'.
+readColWord8 :: T.Text -> BatchFrame -> Either QueryError (VP.Vector Word8)
+readColWord8 colName bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColWord8 v) -> Right v
+    Just _            -> Left (TypeMismatch colName "Expected Word8 column")
+    Nothing -> case bfSource bf of
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing           -> Left (MissingField colName)
+        Just (ColWord8 v) -> Right v
+        Just _            -> Left (TypeMismatch colName "Expected Word8 column")
+      _ -> Left (TypeMismatch colName "Word8 columns are supported on MemBatchSource / derived columns")
+
+-- | Specialized scalar 'Int64' comparison mask evaluation (zero closure calls
+-- on 'MemBatchSource' / materialized columns, specializing CSV loops too).
+evalInt64CmpMask :: T.Text -> CmpOp -> Int64 -> BatchFrame -> Either QueryError Mask
+evalInt64CmpMask colName op !t bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColInt64 v)          -> Right (evalInt64VecCmp op t (bfActive bf) v)
+    Just (ColOptInt64 v valid) -> Right (evalInt64VecCmp op t (maskAnd (bfActive bf) valid) v)
+    Just _                     -> Left (TypeMismatch colName "Expected Int64 column")
+    Nothing | not (null (bfJsonPrefix bf)) -> do
+      v <- readJsonPathInt64 (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
+      Right (evalInt64VecCmp op t (bfActive bf) v)
+    Nothing | Just memo <- bfMemo bf, Just ev <- HM.lookup colName (bmInt64s memo) -> do
+      v <- ev
+      Right (evalInt64VecCmp op t (bfActive bf) v)
+    Nothing -> case bfSource bf of
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing           -> Left (MissingField colName)
+        Just (ColInt64 v) -> Right (evalInt64VecCmp op t (bfActive bf) v)
+        Just _            -> Left (TypeMismatch colName "Expected Int64 column")
+      NdjsonBatchSource pb idx docStarts -> do
+        v <- extractNdjsonInt64 [colName] (bfActive bf) pb idx docStarts
+        Right (evalInt64VecCmp op t (bfActive bf) v)
+      _ -> case op of
+        CmpEq -> evalInt64Mask colName (== t) bf
+        CmpNe -> evalInt64Mask colName (/= t) bf
+        CmpLt -> evalInt64Mask colName (<  t) bf
+        CmpLe -> evalInt64Mask colName (<= t) bf
+        CmpGt -> evalInt64Mask colName (>  t) bf
+        CmpGe -> evalInt64Mask colName (>= t) bf
+
+-- | Specialized caching variant of 'evalInt64CmpMask' for 'keep' stages.
+evalInt64CmpMaskCaching
+  :: T.Text -> CmpOp -> Int64 -> BatchFrame
+  -> Either QueryError (Mask, Maybe (VP.Vector Int64))
+evalInt64CmpMaskCaching colName op !t bf =
+  case bfSource bf of
+    MemBatchSource _ _ -> do
+      m <- evalInt64CmpMask colName op t bf
+      Right (m, Nothing)
+    _ -> case HM.lookup colName (bfDerived bf) of
+      Just _ -> do
+        m <- evalInt64CmpMask colName op t bf
+        Right (m, Nothing)
+      Nothing -> case op of
+        CmpEq -> evalInt64MaskCaching colName (== t) bf
+        CmpNe -> evalInt64MaskCaching colName (/= t) bf
+        CmpLt -> evalInt64MaskCaching colName (<  t) bf
+        CmpLe -> evalInt64MaskCaching colName (<= t) bf
+        CmpGt -> evalInt64MaskCaching colName (>  t) bf
+        CmpGe -> evalInt64MaskCaching colName (>= t) bf
+
+-- | Specialized scalar 'Double' comparison mask evaluation.
+evalDoubleCmpMask :: T.Text -> CmpOp -> Double -> BatchFrame -> Either QueryError Mask
+evalDoubleCmpMask colName op !t bf =
+  case HM.lookup colName (bfDerived bf) of
+    Just (ColDouble v)          -> Right (evalDoubleVecCmp op t (bfActive bf) v)
+    Just (ColOptDouble v valid) -> Right (evalDoubleVecCmp op t (maskAnd (bfActive bf) valid) v)
+    Just _                      -> Left (TypeMismatch colName "Expected Double column")
+    Nothing | not (null (bfJsonPrefix bf)) -> do
+      v <- readJsonPathDouble (bfJsonPrefix bf ++ [colName]) (bf { bfJsonPrefix = [] })
+      Right (evalDoubleVecCmp op t (bfActive bf) v)
+    Nothing | Just memo <- bfMemo bf, Just ev <- HM.lookup colName (bmDoubles memo) -> do
+      v <- ev
+      Right (evalDoubleVecCmp op t (bfActive bf) v)
+    Nothing -> case bfSource bf of
+      MemBatchSource _ cols -> case HM.lookup colName cols of
+        Nothing            -> Left (MissingField colName)
+        Just (ColDouble v) -> Right (evalDoubleVecCmp op t (bfActive bf) v)
+        Just _             -> Left (TypeMismatch colName "Expected Double column")
+      NdjsonBatchSource pb idx docStarts -> do
+        v <- extractNdjsonDouble [colName] (bfActive bf) pb idx docStarts
+        Right (evalDoubleVecCmp op t (bfActive bf) v)
+      _ -> case op of
+        CmpEq -> evalDoubleMask colName (== t) bf
+        CmpNe -> evalDoubleMask colName (/= t) bf
+        CmpLt -> evalDoubleMask colName (<  t) bf
+        CmpLe -> evalDoubleMask colName (<= t) bf
+        CmpGt -> evalDoubleMask colName (>  t) bf
+        CmpGe -> evalDoubleMask colName (>= t) bf
 
 {-# INLINE evalPrimVecMask #-}
 evalPrimVecMask :: VP.Prim a => (a -> Bool) -> Mask -> VP.Vector a -> Mask

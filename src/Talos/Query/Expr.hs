@@ -45,6 +45,8 @@ module Talos.Query.Expr
     -- * Column references & gradual typing helpers
   , colD
   , colI
+  , colW8
+  , colW32
   , colT
   , colB
   , colOptD
@@ -57,6 +59,8 @@ module Talos.Query.Expr
   , JsonStep(..)
   , text
   , int64
+  , word8
+  , word32
   , double
   , bool
   , optDouble
@@ -74,6 +78,8 @@ module Talos.Query.Expr
   , coalesceText
   , litDouble
   , litInt64
+  , litWord8
+  , litWord32
   , litText
     -- * First-class bitmask predicates & hash-set membership (∈ / inSet)
   , maskAllExpr
@@ -111,6 +117,8 @@ module Talos.Query.Expr
     -- * Vectorized batch evaluation
   , evalDouble
   , evalInt64
+  , evalWord8
+  , evalWord32
   , evalText
   , evalMask
   , evalOptDouble
@@ -141,15 +149,19 @@ import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Primitive.Mutable as VPM
-import Data.Word (Word64)
+import Data.Word (Word8, Word32, Word64)
 import GHC.OverloadedLabels (IsLabel(..))
 import GHC.Records (HasField(..))
 import GHC.TypeLits (KnownSymbol, Symbol, symbolVal)
 import Talos.Query.Batch
-  ( BatchFrame(..), evalBoolMask, evalDoubleMask, evalEqTextMask, evalInTextMask
-  , evalInt64Mask, evalNonEmptyMask, evalPrefixTextMask, readColDouble
-  , readColInt64, readColOptDouble, readColOptInt64, readColOptText, readColText
-  , readJsonPathBool, readJsonPathDouble, readJsonPathInt64, readJsonPathText
+  ( BatchFrame(..), CmpOp(..), evalBoolMask, evalDoubleBinCmp, evalDoubleCmpMask
+  , evalDoubleMask, evalDoubleVecCmp, evalEqTextMask, evalInTextMask
+  , evalInt64BinCmp, evalInt64CmpMask, evalInt64Mask, evalInt64VecCmp
+  , evalNonEmptyMask, evalPrefixTextMask, evalWord8BinCmp, evalWord8CmpMask
+  , evalWord8VecCmp, evalWord32BinCmp, evalWord32CmpMask, evalWord32VecCmp
+  , readColBool, readColDouble, readColInt64, readColOptDouble, readColOptInt64
+  , readColOptText, readColText, readColWord8, readColWord32, readJsonPathBool
+  , readJsonPathDouble, readJsonPathInt64, readJsonPathText
   )
 import Talos.Query.Error (QueryError(..))
 import Talos.Query.Join (KeySet(..), probeKeySetMask)
@@ -186,6 +198,8 @@ data Expr (s :: [Type]) a where
   -- Direct column references
   EColDouble    :: !T.Text -> Expr s Double
   EColInt64     :: !T.Text -> Expr s Int64
+  EColWord8     :: !T.Text -> Expr s Word8
+  EColWord32    :: !T.Text -> Expr s Word32
   EColText      :: !T.Text -> Expr s T.Text
   EColBool      :: !T.Text -> Expr s Bool
   EColOptDouble :: !T.Text -> Expr s (Maybe Double)
@@ -204,6 +218,8 @@ data Expr (s :: [Type]) a where
   -- Constants
   ELitDouble    :: !Double -> Expr s Double
   ELitInt64     :: !Int64  -> Expr s Int64
+  ELitWord8     :: !Word8  -> Expr s Word8
+  ELitWord32    :: !Word32 -> Expr s Word32
   ELitText      :: !T.Text -> Expr s T.Text
 
   -- Numeric arithmetic & casts
@@ -251,8 +267,14 @@ data Expr (s :: [Type]) a where
   MPredDouble   :: !(Expr s Double) -> !(Double -> Bool) -> Expr s Bool
   MPredInt64    :: !(Expr s Int64)  -> !(Int64  -> Bool) -> Expr s Bool
   MPredText     :: !(Expr s T.Text) -> !(T.Text -> Bool) -> Expr s Bool
-  MCmpDD        :: !(Expr s Double) -> !(Double -> Double -> Bool) -> !(Expr s Double) -> Expr s Bool
-  MCmpII        :: !(Expr s Int64)  -> !(Int64  -> Int64  -> Bool) -> !(Expr s Int64)  -> Expr s Bool
+  MCmpInt64Lit  :: !(Expr s Int64)  -> !CmpOp -> !Int64  -> Expr s Bool
+  MCmpDoubleLit :: !(Expr s Double) -> !CmpOp -> !Double -> Expr s Bool
+  MCmpWord8Lit  :: !(Expr s Word8)  -> !CmpOp -> !Word8  -> Expr s Bool
+  MCmpWord32Lit :: !(Expr s Word32) -> !CmpOp -> !Word32 -> Expr s Bool
+  MCmpDD        :: !(Expr s Double) -> !CmpOp -> !(Expr s Double) -> Expr s Bool
+  MCmpII        :: !(Expr s Int64)  -> !CmpOp -> !(Expr s Int64)  -> Expr s Bool
+  MCmpWW        :: !(Expr s Word8)  -> !CmpOp -> !(Expr s Word8)  -> Expr s Bool
+  MCmpW32       :: !(Expr s Word32) -> !CmpOp -> !(Expr s Word32) -> Expr s Bool
   MCmpTT        :: !(Expr s T.Text) -> !(T.Text -> T.Text -> Bool) -> !(Expr s T.Text) -> Expr s Bool
 
   -- Stateful streaming Mealy scans (fused by ⨟, cross-batch state managed by ≔ / with!)
@@ -264,6 +286,8 @@ data Expr (s :: [Type]) a where
 directColName :: Expr s a -> Maybe T.Text
 directColName (EColDouble n)    = Just n
 directColName (EColInt64 n)     = Just n
+directColName (EColWord8 n)     = Just n
+directColName (EColWord32 n)    = Just n
 directColName (EColText n)      = Just n
 directColName (EColBool n)      = Just n
 directColName (EColOptDouble n) = Just n
@@ -278,6 +302,8 @@ exprCols :: Expr s a -> [T.Text]
 exprCols e = case e of
   EColDouble n       -> [n]
   EColInt64 n        -> [n]
+  EColWord8 n        -> [n]
+  EColWord32 n       -> [n]
   EColText n         -> [n]
   EColBool n         -> [n]
   EColOptDouble n    -> [n]
@@ -295,6 +321,8 @@ exprCols e = case e of
   EJsonBool []       -> []
   ELitDouble _       -> []
   ELitInt64 _        -> []
+  ELitWord8 _        -> []
+  ELitWord32 _       -> []
   ELitText _         -> []
   EAsDouble a        -> exprCols a
   EAddD a b          -> exprCols a ++ exprCols b
@@ -328,11 +356,17 @@ exprCols e = case e of
   MPrefixText a _    -> exprCols a
   MInKeySet a _      -> exprCols a
   MNonEmpty n        -> [n]
-  MPredDouble a _    -> exprCols a
-  MPredInt64 a _     -> exprCols a
-  MPredText a _      -> exprCols a
+  MPredDouble a _       -> exprCols a
+  MPredInt64 a _        -> exprCols a
+  MPredText a _         -> exprCols a
+  MCmpInt64Lit a _ _    -> exprCols a
+  MCmpDoubleLit a _ _   -> exprCols a
+  MCmpWord8Lit a _ _    -> exprCols a
+  MCmpWord32Lit a _ _   -> exprCols a
   MCmpDD a _ b       -> exprCols a ++ exprCols b
   MCmpII a _ b       -> exprCols a ++ exprCols b
+  MCmpWW a _ b       -> exprCols a ++ exprCols b
+  MCmpW32 a _ b      -> exprCols a ++ exprCols b
   MCmpTT a _ b       -> exprCols a ++ exprCols b
   EScan _ a _        -> exprCols a
   EScanSeg _ m a _   -> exprCols m ++ exprCols a
@@ -343,6 +377,8 @@ prefixExprPath :: [T.Text] -> Expr inner a -> Expr outer a
 prefixExprPath pfx e = case e of
   EColDouble n     -> EJsonDouble (pfx ++ [n])
   EColInt64 n      -> EJsonInt64  (pfx ++ [n])
+  EColWord8 n      -> EColWord8   n
+  EColWord32 n     -> EColWord32  n
   EColText n       -> EJsonText   (pfx ++ [n])
   EColBool n       -> EJsonBool   (pfx ++ [n])
   EColOptDouble n  -> EColOptDouble (T.intercalate "." (pfx ++ [n]))
@@ -355,6 +391,8 @@ prefixExprPath pfx e = case e of
   EJsonBool ps     -> EJsonBool   (pfx ++ ps)
   ELitDouble c     -> ELitDouble c
   ELitInt64 c      -> ELitInt64 c
+  ELitWord8 c      -> ELitWord8 c
+  ELitWord32 c     -> ELitWord32 c
   ELitText c       -> ELitText c
   EAsDouble a      -> EAsDouble (prefixExprPath pfx a)
   EAddD a b        -> EAddD (prefixExprPath pfx a) (prefixExprPath pfx b)
@@ -388,11 +426,17 @@ prefixExprPath pfx e = case e of
   MPrefixText a t  -> MPrefixText (prefixExprPath pfx a) t
   MInKeySet a ks   -> MInKeySet (prefixExprPath pfx a) ks
   MNonEmpty n      -> MNonEmpty (T.intercalate "." (pfx ++ [n]))
-  MPredDouble a p  -> MPredDouble (prefixExprPath pfx a) p
-  MPredInt64 a p   -> MPredInt64  (prefixExprPath pfx a) p
-  MPredText a p    -> MPredText   (prefixExprPath pfx a) p
+  MPredDouble a p       -> MPredDouble   (prefixExprPath pfx a) p
+  MPredInt64 a p        -> MPredInt64    (prefixExprPath pfx a) p
+  MPredText a p         -> MPredText     (prefixExprPath pfx a) p
+  MCmpInt64Lit a op v   -> MCmpInt64Lit  (prefixExprPath pfx a) op v
+  MCmpDoubleLit a op v  -> MCmpDoubleLit (prefixExprPath pfx a) op v
+  MCmpWord8Lit a op v   -> MCmpWord8Lit  (prefixExprPath pfx a) op v
+  MCmpWord32Lit a op v  -> MCmpWord32Lit (prefixExprPath pfx a) op v
   MCmpDD a p b     -> MCmpDD (prefixExprPath pfx a) p (prefixExprPath pfx b)
   MCmpII a p b     -> MCmpII (prefixExprPath pfx a) p (prefixExprPath pfx b)
+  MCmpWW a p b     -> MCmpWW (prefixExprPath pfx a) p (prefixExprPath pfx b)
+  MCmpW32 a p b    -> MCmpW32 (prefixExprPath pfx a) p (prefixExprPath pfx b)
   MCmpTT a p b     -> MCmpTT (prefixExprPath pfx a) p (prefixExprPath pfx b)
   EScan tag a sc   -> EScan tag (prefixExprPath pfx a) sc
   EScanSeg tag m a sc -> EScanSeg tag (prefixExprPath pfx m) (prefixExprPath pfx a) sc
@@ -446,6 +490,16 @@ instance ColExprType Double where
 instance ColExprType Int64 where
   namedColExpr = EColInt64
   jsonPathExpr = EJsonInt64
+
+instance ColExprType Word8 where
+  namedColExpr = EColWord8
+  jsonPathExpr [n] = EColWord8 n
+  jsonPathExpr ns  = EColWord8 (T.intercalate "." ns)
+
+instance ColExprType Word32 where
+  namedColExpr = EColWord32
+  jsonPathExpr [n] = EColWord32 n
+  jsonPathExpr ns  = EColWord32 (T.intercalate "." ns)
 
 instance ColExprType T.Text where
   namedColExpr = EColText
@@ -521,6 +575,8 @@ jPath = jsonPathExpr
 -- Explicit typed column constructors & narrowing witnesses
 colD :: T.Text -> Expr s Double;            colD = EColDouble
 colI :: T.Text -> Expr s Int64;             colI = EColInt64
+colW8 :: T.Text -> Expr s Word8;            colW8 = EColWord8
+colW32 :: T.Text -> Expr s Word32;          colW32 = EColWord32
 colT :: T.Text -> Expr s T.Text;            colT = EColText
 colB :: T.Text -> Expr s Bool;              colB = EColBool
 colOptD :: T.Text -> Expr s (Maybe Double); colOptD = EColOptDouble
@@ -529,6 +585,8 @@ colOptT :: T.Text -> Expr s (Maybe T.Text); colOptT = EColOptText
 
 text      :: Expr s T.Text -> Expr s T.Text;                 text      = id
 int64     :: Expr s Int64  -> Expr s Int64;                  int64     = id
+word8     :: Expr s Word8  -> Expr s Word8;                  word8     = id
+word32    :: Expr s Word32 -> Expr s Word32;                 word32    = id
 double    :: Expr s Double -> Expr s Double;                 double    = id
 bool      :: Expr s Bool   -> Expr s Bool;                   bool      = id
 optDouble :: Expr s (Maybe Double) -> Expr s (Maybe Double); optDouble = id
@@ -541,6 +599,8 @@ class LitExpr a where
 
 instance LitExpr Double where lit = ELitDouble
 instance LitExpr Int64  where lit = ELitInt64
+instance LitExpr Word8  where lit = ELitWord8
+instance LitExpr Word32 where lit = ELitWord32
 instance LitExpr T.Text where lit = ELitText
 
 -- | Concise Int64 -> Double cast (@#price * dbl #qty@).
@@ -566,6 +626,8 @@ coalesceText   :: T.Text -> Expr s (Maybe T.Text) -> Expr s T.Text; coalesceText
 
 litDouble :: Double -> Expr s Double; litDouble = ELitDouble
 litInt64  :: Int64  -> Expr s Int64;  litInt64  = ELitInt64
+litWord8  :: Word8  -> Expr s Word8;  litWord8  = ELitWord8
+litWord32 :: Word32 -> Expr s Word32; litWord32 = ELitWord32
 litText   :: T.Text -> Expr s T.Text; litText   = ELitText
 
 --------------------------------------------------------------------------------
@@ -602,32 +664,60 @@ instance CmpExpr T.Text where
   cmpGe a b            = MCmpTT a (>=) b
 
 instance CmpExpr Int64 where
-  cmpEq e (ELitInt64 !v) = MPredInt64 e (== v)
-  cmpEq a b              = MCmpII a (==) b
-  cmpNe e (ELitInt64 !v) = MPredInt64 e (/= v)
-  cmpNe a b              = MCmpII a (/=) b
-  cmpLt e (ELitInt64 !v) = MPredInt64 e (< v)
-  cmpLt a b              = MCmpII a (<) b
-  cmpLe e (ELitInt64 !v) = MPredInt64 e (<= v)
-  cmpLe a b              = MCmpII a (<=) b
-  cmpGt e (ELitInt64 !v) = MPredInt64 e (> v)
-  cmpGt a b              = MCmpII a (>) b
-  cmpGe e (ELitInt64 !v) = MPredInt64 e (>= v)
-  cmpGe a b              = MCmpII a (>=) b
+  cmpEq e (ELitInt64 !v) = MCmpInt64Lit e CmpEq v
+  cmpEq a b              = MCmpII a CmpEq b
+  cmpNe e (ELitInt64 !v) = MCmpInt64Lit e CmpNe v
+  cmpNe a b              = MCmpII a CmpNe b
+  cmpLt e (ELitInt64 !v) = MCmpInt64Lit e CmpLt v
+  cmpLt a b              = MCmpII a CmpLt b
+  cmpLe e (ELitInt64 !v) = MCmpInt64Lit e CmpLe v
+  cmpLe a b              = MCmpII a CmpLe b
+  cmpGt e (ELitInt64 !v) = MCmpInt64Lit e CmpGt v
+  cmpGt a b              = MCmpII a CmpGt b
+  cmpGe e (ELitInt64 !v) = MCmpInt64Lit e CmpGe v
+  cmpGe a b              = MCmpII a CmpGe b
+
+instance CmpExpr Word8 where
+  cmpEq e (ELitWord8 !v) = MCmpWord8Lit e CmpEq v
+  cmpEq a b              = MCmpWW a CmpEq b
+  cmpNe e (ELitWord8 !v) = MCmpWord8Lit e CmpNe v
+  cmpNe a b              = MCmpWW a CmpNe b
+  cmpLt e (ELitWord8 !v) = MCmpWord8Lit e CmpLt v
+  cmpLt a b              = MCmpWW a CmpLt b
+  cmpLe e (ELitWord8 !v) = MCmpWord8Lit e CmpLe v
+  cmpLe a b              = MCmpWW a CmpLe b
+  cmpGt e (ELitWord8 !v) = MCmpWord8Lit e CmpGt v
+  cmpGt a b              = MCmpWW a CmpGt b
+  cmpGe e (ELitWord8 !v) = MCmpWord8Lit e CmpGe v
+  cmpGe a b              = MCmpWW a CmpGe b
+
+instance CmpExpr Word32 where
+  cmpEq e (ELitWord32 !v) = MCmpWord32Lit e CmpEq v
+  cmpEq a b               = MCmpW32 a CmpEq b
+  cmpNe e (ELitWord32 !v) = MCmpWord32Lit e CmpNe v
+  cmpNe a b               = MCmpW32 a CmpNe b
+  cmpLt e (ELitWord32 !v) = MCmpWord32Lit e CmpLt v
+  cmpLt a b               = MCmpW32 a CmpLt b
+  cmpLe e (ELitWord32 !v) = MCmpWord32Lit e CmpLe v
+  cmpLe a b               = MCmpW32 a CmpLe b
+  cmpGt e (ELitWord32 !v) = MCmpWord32Lit e CmpGt v
+  cmpGt a b               = MCmpW32 a CmpGt b
+  cmpGe e (ELitWord32 !v) = MCmpWord32Lit e CmpGe v
+  cmpGe a b               = MCmpW32 a CmpGe b
 
 instance CmpExpr Double where
-  cmpEq e (ELitDouble !v) = MPredDouble e (== v)
-  cmpEq a b               = MCmpDD a (==) b
-  cmpNe e (ELitDouble !v) = MPredDouble e (/= v)
-  cmpNe a b               = MCmpDD a (/=) b
-  cmpLt e (ELitDouble !v) = MPredDouble e (< v)
-  cmpLt a b               = MCmpDD a (<) b
-  cmpLe e (ELitDouble !v) = MPredDouble e (<= v)
-  cmpLe a b               = MCmpDD a (<=) b
-  cmpGt e (ELitDouble !v) = MPredDouble e (> v)
-  cmpGt a b               = MCmpDD a (>) b
-  cmpGe e (ELitDouble !v) = MPredDouble e (>= v)
-  cmpGe a b               = MCmpDD a (>=) b
+  cmpEq e (ELitDouble !v) = MCmpDoubleLit e CmpEq v
+  cmpEq a b               = MCmpDD a CmpEq b
+  cmpNe e (ELitDouble !v) = MCmpDoubleLit e CmpNe v
+  cmpNe a b               = MCmpDD a CmpNe b
+  cmpLt e (ELitDouble !v) = MCmpDoubleLit e CmpLt v
+  cmpLt a b               = MCmpDD a CmpLt b
+  cmpLe e (ELitDouble !v) = MCmpDoubleLit e CmpLe v
+  cmpLe a b               = MCmpDD a CmpLe b
+  cmpGt e (ELitDouble !v) = MCmpDoubleLit e CmpGt v
+  cmpGt a b               = MCmpDD a CmpGt b
+  cmpGe e (ELitDouble !v) = MCmpDoubleLit e CmpGe v
+  cmpGe a b               = MCmpDD a CmpGe b
 
 infix 4 .==, ./=, .<, .<=, .>, .>=, ∈
 
@@ -819,6 +909,26 @@ evalMask expr bf = case expr of
     Right (evalTextMaskActive (\t -> HS.member (SBS.toShort (TE.encodeUtf8 t)) set) (bfActive bf) tv)
   MNonEmpty name ->
     evalNonEmptyMask name bf
+  MCmpInt64Lit (EColInt64 name) op v ->
+    evalInt64CmpMask name op v bf
+  MCmpInt64Lit e op v -> do
+    vec <- evalInt64 e bf
+    Right (evalInt64VecCmp op v (bfActive bf) vec)
+  MCmpDoubleLit (EColDouble name) op v ->
+    evalDoubleCmpMask name op v bf
+  MCmpDoubleLit e op v -> do
+    vec <- evalDouble e bf
+    Right (evalDoubleVecCmp op v (bfActive bf) vec)
+  MCmpWord8Lit (EColWord8 name) op v ->
+    evalWord8CmpMask name op v bf
+  MCmpWord8Lit e op v -> do
+    vec <- evalWord8 e bf
+    Right (evalWord8VecCmp op v (bfActive bf) vec)
+  MCmpWord32Lit (EColWord32 name) op v ->
+    evalWord32CmpMask name op v bf
+  MCmpWord32Lit e op v -> do
+    vec <- evalWord32 e bf
+    Right (evalWord32VecCmp op v (bfActive bf) vec)
   MPredInt64 (EColInt64 name) p ->
     evalInt64Mask name p bf
   MPredInt64 e p -> do
@@ -835,14 +945,22 @@ evalMask expr bf = case expr of
   MPredText e p -> do
     tv <- evalText e bf
     Right (evalTextMaskActive p (bfActive bf) tv)
-  MCmpDD e1 p e2 -> do
+  MCmpDD e1 op e2 -> do
     v1 <- evalDouble e1 bf
     v2 <- evalDouble e2 bf
-    Right (evalBinPrimMaskActive p (bfActive bf) v1 v2)
-  MCmpII e1 p e2 -> do
+    Right (evalDoubleBinCmp op (bfActive bf) v1 v2)
+  MCmpII e1 op e2 -> do
     v1 <- evalInt64 e1 bf
     v2 <- evalInt64 e2 bf
-    Right (evalBinPrimMaskActive p (bfActive bf) v1 v2)
+    Right (evalInt64BinCmp op (bfActive bf) v1 v2)
+  MCmpWW e1 op e2 -> do
+    v1 <- evalWord8 e1 bf
+    v2 <- evalWord8 e2 bf
+    Right (evalWord8BinCmp op (bfActive bf) v1 v2)
+  MCmpW32 e1 op e2 -> do
+    v1 <- evalWord32 e1 bf
+    v2 <- evalWord32 e2 bf
+    Right (evalWord32BinCmp op (bfActive bf) v1 v2)
   MCmpTT e1 p e2 -> do
     v1 <- evalText e1 bf
     v2 <- evalText e2 bf
@@ -886,23 +1004,6 @@ evalPrimMaskActive p (Mask n activeWs) v =
           | otherwise =
               let !bit = countTrailingZeros w
                   !acc' = if p (VP.unsafeIndex v (base + bit)) then acc .|. (1 `shiftL` bit) else acc
-              in go (w .&. (w - 1)) acc'
-    in go w0 0
-
-{-# INLINE evalBinPrimMaskActive #-}
-evalBinPrimMaskActive :: VP.Prim a => (a -> a -> Bool) -> Mask -> VP.Vector a -> VP.Vector a -> Mask
-evalBinPrimMaskActive p (Mask n activeWs) v1 v2 =
-  Mask n $ VP.generate (VP.length activeWs) $ \wIdx ->
-    let !base = wIdx `shiftL` 6
-        !w0   = VP.unsafeIndex activeWs wIdx
-        go !w !acc
-          | w == 0    = acc
-          | otherwise =
-              let !bit = countTrailingZeros w
-                  !idx = base + bit
-                  !acc' = if p (VP.unsafeIndex v1 idx) (VP.unsafeIndex v2 idx)
-                            then acc .|. (1 `shiftL` bit)
-                            else acc
               in go (w .&. (w - 1)) acc'
     in go w0 0
 
@@ -978,6 +1079,18 @@ evalInt64 expr bf = case expr of
       StatefulScan _ c0 stepC _ ->
         let (_, bMask) = runBoolOnBoxed (bfActive bf) kv c0 stepC
         in snd <$> runSingleBatchSegPrimScan tag bMask src s0 step bf 0
+
+evalWord8 :: Expr s Word8 -> BatchFrame -> Either QueryError (VP.Vector Word8)
+evalWord8 expr bf = case expr of
+  EColWord8 name -> readColWord8 name bf
+  ELitWord8 w    -> Right (VP.replicate (bfLen bf) w)
+  _              -> Left (TypeMismatch "word8" "Unsupported Word8 expression")
+
+evalWord32 :: Expr s Word32 -> BatchFrame -> Either QueryError (VP.Vector Word32)
+evalWord32 expr bf = case expr of
+  EColWord32 name -> readColWord32 name bf
+  ELitWord32 w    -> Right (VP.replicate (bfLen bf) w)
+  _               -> Left (TypeMismatch "word32" "Unsupported Word32 expression")
 
 evalText :: Expr s T.Text -> BatchFrame -> Either QueryError (V.Vector T.Text)
 evalText expr bf = case expr of

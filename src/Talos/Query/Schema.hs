@@ -60,6 +60,7 @@ import Data.Int (Int64)
 import Data.Kind (Constraint, Type)
 import Data.Proxy (Proxy(..))
 import qualified Data.Text as T
+import Data.Word (Word8, Word32)
 import GHC.Generics
 import GHC.OverloadedLabels (IsLabel(..))
 import GHC.TypeLits (ErrorMessage(..), KnownSymbol, Symbol, TypeError, symbolVal)
@@ -191,6 +192,8 @@ instance ReflectColKind Double where reflectColKind _ = Just RefDoubleK
 instance ReflectColKind Int64  where reflectColKind _ = Just RefInt64K
 instance ReflectColKind T.Text where reflectColKind _ = Just RefTextK
 instance ReflectColKind Bool   where reflectColKind _ = Nothing
+instance ReflectColKind Word8  where reflectColKind _ = Nothing
+instance ReflectColKind Word32 where reflectColKind _ = Nothing
 instance ReflectColKind (Maybe a) where reflectColKind _ = Nothing
 instance ReflectColKind (Json s)  where reflectColKind _ = Nothing
 
