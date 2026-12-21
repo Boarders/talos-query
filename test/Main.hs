@@ -1,4 +1,5 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedLabels #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
@@ -163,9 +164,45 @@ encodeCsvField t
       BB.char7 '"' <> BB.stringUtf8 (T.unpack (T.replace "\"" "\"\"" t)) <> BB.char7 '"'
   | otherwise = BB.stringUtf8 (T.unpack t)
 
+-- AST coverage helpers for Hedgehog `cover` reporting
+dExprAny :: (RandDExpr -> Bool) -> RandDExpr -> Bool
+dExprAny p e = p e || case e of
+  RAdd a b  -> dExprAny p a || dExprAny p b
+  RSub a b  -> dExprAny p a || dExprAny p b
+  RMul a b  -> dExprAny p a || dExprAny p b
+  RAbs a    -> dExprAny p a
+  RNeg a    -> dExprAny p a
+  RIf c a b -> predHasDExpr p c || dExprAny p a || dExprAny p b
+  _         -> False
+
+predHasDExpr :: (RandDExpr -> Bool) -> RandPred -> Bool
+predHasDExpr p pr = case pr of
+  PGtD a b -> dExprAny p a || dExprAny p b
+  PAnd a b -> predHasDExpr p a || predHasDExpr p b
+  POr  a b -> predHasDExpr p a || predHasDExpr p b
+  PNot a   -> predHasDExpr p a
+  _        -> False
+
+predAny :: (RandPred -> Bool) -> RandPred -> Bool
+predAny p pr = p pr || case pr of
+  PAnd a b -> predAny p a || predAny p b
+  POr  a b -> predAny p a || predAny p b
+  PNot a   -> predAny p a
+  _        -> False
+
+dExprHasPred :: (RandPred -> Bool) -> RandDExpr -> Bool
+dExprHasPred p e = case e of
+  RAdd a b  -> dExprHasPred p a || dExprHasPred p b
+  RSub a b  -> dExprHasPred p a || dExprHasPred p b
+  RMul a b  -> dExprHasPred p a || dExprHasPred p b
+  RAbs a    -> dExprHasPred p a
+  RNeg a    -> dExprHasPred p a
+  RIf c a b -> predAny p c || dExprHasPred p a || dExprHasPred p b
+  _         -> False
+
 prop_cassavaRandomExprOracle :: Property
-prop_cassavaRandomExprOracle = property $ do
-  nRows <- forAll $ Gen.int (Range.linear 1 200)
+prop_cassavaRandomExprOracle = withTests 250 $ property $ do
+  nRows <- forAll $ Gen.int (Range.linear 1 350)
   useCrlf <- forAll Gen.bool
   useQuotes <- forAll Gen.bool
   rawRows <- forAll $ Gen.list (Range.singleton nRows) $ do
@@ -179,6 +216,31 @@ prop_cassavaRandomExprOracle = property $ do
     pure (g, t, x, y, n)
   predAst <- forAll $ genRandPred 2
   exprAst <- forAll $ genRandDExpr 2
+
+  -- Coverage assertions across the entire generated AST & CSV input space:
+  let hasD f = dExprAny f exprAst || predHasDExpr f predAst
+      hasP f = predAny f predAst || dExprHasPred f exprAst
+  cover 10 "expr:RX"       (hasD (\case RX        -> True; _ -> False))
+  cover 10 "expr:RY"       (hasD (\case RY        -> True; _ -> False))
+  cover 10 "expr:RN"       (hasD (\case RN        -> True; _ -> False))
+  cover 10 "expr:RLit"     (hasD (\case RLit{}    -> True; _ -> False))
+  cover 10 "expr:RAdd"     (hasD (\case RAdd{}    -> True; _ -> False))
+  cover 10 "expr:RSub"     (hasD (\case RSub{}    -> True; _ -> False))
+  cover 10 "expr:RMul"     (hasD (\case RMul{}    -> True; _ -> False))
+  cover 10 "expr:RAbs"     (hasD (\case RAbs{}    -> True; _ -> False))
+  cover 10 "expr:RNeg"     (hasD (\case RNeg{}    -> True; _ -> False))
+  cover 10 "expr:RIf"      (hasD (\case RIf{}     -> True; _ -> False))
+  cover 10 "pred:PEqGrp"   (hasP (\case PEqGrp{}  -> True; _ -> False))
+  cover 10 "pred:PGtD"     (hasP (\case PGtD{}    -> True; _ -> False))
+  cover 10 "pred:PLtN"     (hasP (\case PLtN{}    -> True; _ -> False))
+  cover 10 "pred:PAnd"     (hasP (\case PAnd{}    -> True; _ -> False))
+  cover 10 "pred:POr"      (hasP (\case POr{}     -> True; _ -> False))
+  cover 10 "pred:PNot"     (hasP (\case PNot{}    -> True; _ -> False))
+  cover 30 "csv:quoted"    useQuotes
+  cover 30 "csv:unquoted"  (not useQuotes)
+  cover 30 "csv:crlf"      useCrlf
+  cover 30 "batches:multi" (nRows > 64)
+
   let eol = if useCrlf then BB.byteString "\r\n" else BB.char7 '\n'
       csvBS = LBS.toStrict . BB.toLazyByteString $
         BB.byteString "grp,tag,x,y,n" <> eol <>
@@ -221,6 +283,8 @@ prop_cassavaRandomExprOracle = property $ do
                               , ( case xs of { ((r,_):_) -> Just (cerTag r); [] -> Nothing }
                                 , VP.fromList vs ))))))))
              ) byMap
+  cover 3  "filter:empty"   (oCnt == 0)
+  cover 30 "filter:partial" (oCnt > 0 && oCnt < nRows)
   -- Test both default config AND small-batch (64) multi-batch execution!
   let cfgSmall = defaultRunConfig { rcBatchSize = 64, rcMinFastPathBytes = 0 }
   resDefault <- evalIO (run (csvBytes csvBS) q)
@@ -249,6 +313,88 @@ prop_cassavaRandomExprOracle = property $ do
             tfI === gfI
             tfT === gfT
             tvec === gvec
+
+-- Large-scale 10,000-row multi-batch + parallel stress test vs cassava oracle
+-- (spans multiple 4,096-row batches and multiple parallel worker slices!).
+prop_cassavaLargeMultiBatchStress :: Property
+prop_cassavaLargeMultiBatchStress = withTests 12 $ property $ do
+  useQuotes <- forAll Gen.bool
+  predAst   <- forAll $ genRandPred 2
+  exprAst   <- forAll $ genRandDExpr 2
+  let nRows = 10000 :: Int
+      grps  = V.fromList ["A", "B", "C", "D"] :: V.Vector T.Text
+      tags  = if useQuotes
+                then V.fromList ["plain", "a,b", "say \"hi\"", "lead space"]
+                else V.fromList ["plain", "alpha", "beta", "gamma"]
+      csvBS = LBS.toStrict . BB.toLazyByteString $
+        BB.byteString "grp,tag,x,y,n\n" <>
+        foldMap (\i ->
+          let g = grps V.! (i `mod` 4)
+              t = tags V.! ((i * 7 + i `div` 4) `mod` 4)
+              x = fromIntegral (((i * 37) `mod` 201) - 100) / 4.0 :: Double
+              y = fromIntegral (((i * 53) `mod` 201) - 100) / 4.0 :: Double
+              n = fromIntegral (((i * 19) `mod` 41) - 20) :: Int64
+          in encodeCsvField g <> BB.char7 ',' <>
+             encodeCsvField t <> BB.char7 ',' <>
+             BB.doubleDec x <> BB.char7 ',' <>
+             BB.doubleDec y <> BB.char7 ',' <>
+             BB.int64Dec n <> BB.char7 '\n') [0 .. nRows - 1]
+      q = from @ExprRowS
+        ≫ keep (compilePred predAst)
+        ≫ #val ≔ compileDExpr exprAst
+        ≫ ( (count &&& sumOf #val &&& variance #val &&& stdDev #val &&& topK 5 #val &&& firstDouble #val)
+            &&& by #grp (count &&& sumOf #val &&& variance #val &&& stdDev #val &&& topK 5 #val &&& firstDouble #val &&& firstInt64 #n &&& firstText #tag)
+          )
+  cassavaRows <- case Cassava.decodeByName (LBS.fromStrict csvBS) of
+    Left err       -> annotate ("cassava decode failed: " ++ err) >> failure
+    Right (_, vec) -> pure (V.toList vec)
+  let kept = [(r, evalOracleDExpr exprAst r) | r <- cassavaRows, evalOraclePred predAst r]
+      vals = map snd kept
+      oCnt = length kept
+      oSum = sum vals
+      oVar = oracleVariance vals
+      oStd = sqrt <$> oVar
+      oTop = take 5 (sortBy (\a b -> compare (Down a) (Down b)) vals)
+      oFst = case vals of { (v:_) -> Just v; [] -> Nothing }
+      byMap = M.fromListWith (\new old -> old ++ new) [(cerGrp r, [(r, v)]) | (r, v) <- kept]
+      oGrp = M.map (\xs ->
+               let vs = map snd xs
+                   vVar = oracleVariance vs
+               in ( length xs
+                  , ( sum vs
+                    , ( vVar
+                      , ( sqrt <$> vVar
+                        , ( take 5 (sortBy (\a b -> compare (Down a) (Down b)) vs)
+                          , ( case vs of { (v:_) -> Just v; [] -> Nothing }
+                            , ( case xs of { ((r,_):_) -> Just (cerN r); [] -> Nothing }
+                              , case xs of { ((r,_):_) -> Just (cerTag r); [] -> Nothing } )))))))
+             ) byMap
+  -- Force multi-worker parallel slicing on 10k rows (~250 KB) via rcMinParallelBytes = 32768!
+  let cfgPar = defaultRunConfig { rcMinParallelBytes = 32768 }
+  resSeq <- evalIO (run (csvBytes csvBS) q)
+  resPar <- evalIO (runWith cfgPar (csvPar csvBS) q)
+  forM_ [resSeq, resPar] $ \res -> case res of
+    Left err -> annotate (show err) >> failure
+    Right ((tCnt, (tSum, (tVar, (tStd, (tTop, tFst))))), tGrp) -> do
+      tCnt === oCnt
+      assert (approxEqD tSum oSum)
+      assert (approxEqMaybeD tVar oVar)
+      assert (approxEqMaybeD tStd oStd)
+      tTop === oTop
+      tFst === oFst
+      M.keys tGrp === M.keys oGrp
+      forM_ (M.toList oGrp) $ \(gk, (gc, (gs, (gv, (gsd, (gt, (gfD, (gfI, gfT)))))))) ->
+        case M.lookup gk tGrp of
+          Nothing -> failure
+          Just (tc, (ts, (tv, (tsd, (tt, (tfD, (tfI, tfT))))))) -> do
+            tc  === gc
+            assert (approxEqD ts gs)
+            assert (approxEqMaybeD tv gv)
+            assert (approxEqMaybeD tsd gsd)
+            tt  === gt
+            tfD === gfD
+            tfI === gfI
+            tfT === gfT
 
 type RowS =
   '[ "exchange" ::: Text
@@ -589,7 +735,8 @@ main = defaultMain $ testGroup "talos-query v2 test suite"
       , testProperty "Unified CSV == NDJSON == Haskell reference oracle" prop_csvNdjsonAndOracleAgree
       , testProperty "Multi-core parallel CSV matches sequential exactly" prop_parallelMatchesSequential
       , testProperty "RunConfig projected SIMD fast path matches full RFC 4180 across batch sizes" prop_fastProjMatchesFullConfig
-      , testProperty "Random CSV + random expression AST matches cassava + Haskell oracle" prop_cassavaRandomExprOracle
+      , testProperty "Random CSV + random expression AST matches cassava + Haskell oracle (with coverage)" prop_cassavaRandomExprOracle
+      , testProperty "10,000-row multi-batch + parallel stress test matches cassava + Haskell oracle" prop_cassavaLargeMultiBatchStress
       ]
   , unitTests
   ]
