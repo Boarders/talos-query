@@ -16,28 +16,24 @@
 -- | Gradually typed vectorized column, bitmask, and Mealy-scan expressions
 -- ('Expr', with @type MaskExpr s = Expr s Bool@).
 --
--- Supports three seamless modes:
+-- Supports three modes:
 --
--- 1. __Point-free schema-checked labels__ (@#price@, @#exchange@, @#iex@):
---    under @from \@CorridorLog@, column types are inferred from the schema and
---    typos fail at compile time.
--- 2. __Gradual / dynamic exploration__ (@fromAny@ or @dyn "col"@):
---    under 'AnySchema', @#col@ resolves dynamically with zero upfront schema.
--- 3. __Nested JSON path stepping__ (@#footnote .: #author@):
---    works both statically (with @"footnote" ::: Json FootnoteSchema@) and
---    dynamically on NDJSON or JSON-embedded-in-CSV!
---
--- == Example: Unified Expressions, Masks & Scans
+-- 1. __Schema-checked labels__ (@#price@, @#exchange@):
+--    under @from \@Schema@, column types are inferred from the schema and
+--    missing columns fail at compile time.
+-- 2. __Gradual \/ dynamic exploration__ (@fromAny@ or @dyn "col"@):
+--    under 'AnySchema', @#col@ resolves dynamically with no upfront schema.
+-- 3. __Nested JSON path stepping__ (@#meta .: #author@):
+--    works both statically (with @"meta" ::: Json MetaSchema@) and
+--    dynamically on NDJSON or JSON-in-CSV.
 --
 -- @
--- -- Pure column arithmetic, bitmask predicates, and fused Mealy scans are ALL
--- -- unified under @Expr s a@ (with @MaskExpr s = Expr s Bool@):
--- from \@CorridorLog
---   ≫ #delta_ft   ≔ #interior_ft - #exterior_ft          -- Expr s Double
---   ≫ #impossible ≔ #delta_ft .> 0.026                   -- Expr s Bool (512-byte Mask!)
---   ≫ #newHall    ≔ #hallway ⨟ changed                   -- Expr s Bool (Mealy scan!)
---   ≫ #smooth_dT  ≔ #temp_c  ⨟ diff ⨟ rollingMean 2      -- Fused Mealy scan!
---   ≫ #seg_steps  ≔ #steps   ⨟ segmented #newHall runSum -- APL segmented scan!
+-- from \@Schema
+--   ≫ #delta    ≔ #high - #low                 -- Expr s Double
+--   ≫ #flagged  ≔ #delta .> 1.0                -- Expr s Bool (bitmask)
+--   ≫ #newGroup ≔ #group ⨟ changed             -- Expr s Bool (Mealy scan)
+--   ≫ #smoothed ≔ #val   ⨟ diff ⨟ rollingMean 2 -- Fused Mealy scan
+--   ≫ #cumDelta ≔ #delta ⨟ segmented #newGroup runSum
 -- @
 module Talos.Query.Expr
   ( -- * Unified column, bitmask & scan expression GADT
@@ -168,7 +164,7 @@ import Talos.Query.Schema
 -- 1. Unified Expr GADT (Columns, Arithmetic, Bitmasks & Mealy Scans)
 --------------------------------------------------------------------------------
 
--- | First-class bitmask expression: simply a boolean column expression!
+-- | First-class bitmask expression (a boolean column expression).
 type MaskExpr s = Expr s Bool
 
 -- | Typed column input witness for Mealy scans ('EScan' / 'EScanSeg' / 'EScanRst').
@@ -721,10 +717,10 @@ resetOn = ResetOnScan
 
 -- | Right-hand side operator of the column-to-Mealy scan pipe ('⨟'):
 --
--- * @#hallway ⨟ changed@
--- * @#temp_c  ⨟ diff ⨟ rollingMean 3@ (fuses into ONE single Mealy pass!)
--- * @#steps   ⨟ segmented #newHall runSum@
--- * @#steps   ⨟ resetOn #hallway runSum@
+-- * @#group ⨟ changed@
+-- * @#val   ⨟ diff ⨟ rollingMean 3@ (fuses into a single Mealy pass)
+-- * @#steps ⨟ segmented #newGroup runSum@
+-- * @#steps ⨟ resetOn #group runSum@
 class ScanOp (s :: [Type]) a b op | op -> a b where
   applyScanOp :: ScanInputTag a -> Expr s a -> op -> Expr s b
 
@@ -746,7 +742,7 @@ instance (s ~ s', a ~ a', b ~ b') => ScanOp s a b (ResetOnScan s' a' b') where
 
 -- | Left-to-right column-to-Mealy scan pipe (Unicode).
 -- LHS is concrete @Expr s a@, so GHC immediately resolves @#col@ from the schema
--- and infers polymorphic scans like @diff@ and @runSum@ with ZERO annotations!
+-- and infers polymorphic scans like @diff@ and @runSum@ without type annotations
 infixl 3 ⨟
 {-# INLINE (⨟) #-}
 (⨟) :: (ScanInputVal a, ScanOp s a b op) => Expr s a -> op -> Expr s b

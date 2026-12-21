@@ -16,7 +16,7 @@ import Control.Monad.IO.Class (MonadIO, liftIO)
 import qualified Data.ByteString as BS
 import System.IO (IOMode(..), hClose, openBinaryFile, withBinaryFile)
 import Talos.Query.Batch (BatchFrame(..), ndjsonToBatches)
-import Talos.Query.Config (RunConfig(..), defaultRunConfig)
+import Talos.Query.Config (RunConfig(..), StepFlow(..), defaultRunConfig)
 import Talos.Query.Error (QueryError)
 import Talos.Query.Mask (maskNone)
 import Talos.Query.Pipeline
@@ -41,7 +41,7 @@ runNdjsonFile :: Query s r -> FilePath -> IO (Either QueryError r)
 runNdjsonFile = runNdjsonFileWithConfig defaultRunConfig
 
 runNdjsonFileWithConfig :: RunConfig -> Query s r -> FilePath -> IO (Either QueryError r)
-runNdjsonFileWithConfig cfg (Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ _)) path =
+runNdjsonFileWithConfig cfg (Query (Stage _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ _)) path =
   withBinaryFile path ReadMode $ \h -> go h BS.empty st0 acc0
   where
     !chunkBytes = max 65536 (rcFileChunkBytes cfg)
@@ -65,9 +65,9 @@ runNdjsonFileWithConfig cfg (Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink
                  Left err -> pure (Left err)
                  Right batches -> case feedBatches stepStage stepSink st acc batches of
                    Left err -> pure (Left err)
-                   Right (st', acc', cont)
-                     | not cont || isEof -> pure (Right (doneSink acc'))
-                     | otherwise         -> go h nextCarry st' acc'
+                   Right (st', acc', flow)
+                     | flow == Stop || isEof -> pure (Right (doneSink acc'))
+                     | otherwise             -> go h nextCarry st' acc'
 
 -- | Stream a monadic 'QueryM' over an NDJSON file in bounded memory.
 {-# INLINE runNdjsonFileM #-}
@@ -104,46 +104,50 @@ runNdjsonFileWithConfigM cfg (QueryM (StageM st0 stepStage) (SinkM acc0 stepSink
                    eStep <- feedBatchesM stepStage stepSink st acc batches
                    case eStep of
                      Left err -> pure (Left err)
-                     Right (st', acc', cont)
-                       | not cont || isEof -> Right <$> doneSink acc'
-                       | otherwise         -> go h nextCarry st' acc'
+                     Right (st', acc', flow)
+                       | flow == Stop || isEof -> Right <$> doneSink acc'
+                       | otherwise             -> go h nextCarry st' acc'
 
 feedBatches
-  :: (st -> BatchFrame -> Either QueryError (st, BatchFrame, Bool))
+  :: (st -> BatchFrame -> Either QueryError (st, BatchFrame, StepFlow))
   -> (acc -> BatchFrame -> Either QueryError acc)
   -> st
   -> acc
   -> [BatchFrame]
-  -> Either QueryError (st, acc, Bool)
+  -> Either QueryError (st, acc, StepFlow)
 feedBatches stepStage stepSink = go
   where
-    go !st !acc [] = Right (st, acc, True)
+    go !st !acc [] = Right (st, acc, Continue)
     go !st !acc (bf:rest) = do
-      (st', bf', cont) <- stepStage st bf
+      (st', bf', flow) <- stepStage st bf
       !acc' <- if maskNone (bfActive bf')
                  then Right acc
                  else stepSink acc bf'
-      if cont then go st' acc' rest else Right (st', acc', False)
+      case flow of
+        Continue -> go st' acc' rest
+        Stop     -> Right (st', acc', Stop)
 
 feedBatchesM
   :: Monad m
-  => (st -> BatchFrame -> m (Either QueryError (st, BatchFrame, Bool)))
+  => (st -> BatchFrame -> m (Either QueryError (st, BatchFrame, StepFlow)))
   -> (acc -> BatchFrame -> m (Either QueryError acc))
   -> st
   -> acc
   -> [BatchFrame]
-  -> m (Either QueryError (st, acc, Bool))
+  -> m (Either QueryError (st, acc, StepFlow))
 feedBatchesM stepStage stepSink = go
   where
-    go !st !acc [] = pure (Right (st, acc, True))
+    go !st !acc [] = pure (Right (st, acc, Continue))
     go !st !acc (bf:rest) = do
       rSt <- stepStage st bf
       case rSt of
         Left err -> pure (Left err)
-        Right (st', bf', cont) -> do
+        Right (st', bf', flow) -> do
           rAcc <- if maskNone (bfActive bf')
                     then pure (Right acc)
                     else stepSink acc bf'
           case rAcc of
             Left err   -> pure (Left err)
-            Right acc' -> if cont then go st' acc' rest else pure (Right (st', acc', False))
+            Right acc' -> case flow of
+              Continue -> go st' acc' rest
+              Stop     -> pure (Right (st', acc', Stop))

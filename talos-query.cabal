@@ -80,6 +80,7 @@ test-suite talos-query-test
   build-depends:
     , base
     , bytestring
+    , cassava              >= 0.5
     , containers
     , hedgehog             >= 1.4
     , talos

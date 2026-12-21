@@ -6,12 +6,17 @@
 
 module Main (main) where
 
+import Control.Monad (forM_)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as LBS
+import qualified Data.Csv as Cassava
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.List (sortBy)
 import qualified Data.Map.Strict as M
+import Data.Ord (Down(..))
 import qualified Data.Text as T
+import qualified Data.Vector as V
 import qualified Data.Vector.Primitive as VP
 import Hedgehog hiding (diff)
 import qualified Hedgehog.Gen as Gen
@@ -21,6 +26,229 @@ import Talos.Query.Prelude
 import Test.Tasty
 import Test.Tasty.Hedgehog (testProperty)
 import Test.Tasty.HUnit (assertBool, assertEqual, testCase)
+
+type ExprRowS =
+  '[ "grp" ::: Text
+   , "tag" ::: Text
+   , "x"   ::: Double
+   , "y"   ::: Double
+   , "n"   ::: Int64
+   ]
+
+data CassavaExprRow = CassavaExprRow
+  { cerGrp :: !T.Text
+  , cerTag :: !T.Text
+  , cerX   :: !Double
+  , cerY   :: !Double
+  , cerN   :: !Int64
+  } deriving (Show, Eq)
+
+instance Cassava.FromNamedRecord CassavaExprRow where
+  parseNamedRecord r =
+    CassavaExprRow <$> r Cassava..: "grp" <*> r Cassava..: "tag" <*> r Cassava..: "x" <*> r Cassava..: "y" <*> r Cassava..: "n"
+
+data RandPred
+  = PEqGrp !T.Text
+  | PGtD !RandDExpr !RandDExpr
+  | PLtN !Int64
+  | PAnd !RandPred !RandPred
+  | POr  !RandPred !RandPred
+  | PNot !RandPred
+  deriving (Show, Eq)
+
+data RandDExpr
+  = RX
+  | RY
+  | RN
+  | RLit !Double
+  | RAdd !RandDExpr !RandDExpr
+  | RSub !RandDExpr !RandDExpr
+  | RMul !RandDExpr !RandDExpr
+  | RAbs !RandDExpr
+  | RNeg !RandDExpr
+  | RIf  !RandPred !RandDExpr !RandDExpr
+  deriving (Show, Eq)
+
+genRandDExpr :: Int -> Gen RandDExpr
+genRandDExpr 0 = Gen.choice
+  [ pure RX
+  , pure RY
+  , pure RN
+  , RLit . (\k -> fromIntegral k / 4.0) <$> Gen.int (Range.linear (-20) 20)
+  ]
+genRandDExpr d = Gen.choice
+  [ genRandDExpr 0
+  , RAdd <$> genRandDExpr (d - 1) <*> genRandDExpr (d - 1)
+  , RSub <$> genRandDExpr (d - 1) <*> genRandDExpr (d - 1)
+  , RMul <$> genRandDExpr (d - 1) <*> genRandDExpr 0
+  , RAbs <$> genRandDExpr (d - 1)
+  , RNeg <$> genRandDExpr (d - 1)
+  , RIf  <$> genRandPred (d - 1) <*> genRandDExpr (d - 1) <*> genRandDExpr (d - 1)
+  ]
+
+genRandPred :: Int -> Gen RandPred
+genRandPred 0 = Gen.choice
+  [ PEqGrp <$> Gen.element ["A", "B", "C", "D"]
+  , PGtD   <$> genRandDExpr 1 <*> genRandDExpr 1
+  , PLtN   <$> Gen.int64 (Range.linear (-10) 10)
+  ]
+genRandPred d = Gen.choice
+  [ genRandPred 0
+  , PAnd <$> genRandPred (d - 1) <*> genRandPred (d - 1)
+  , POr  <$> genRandPred (d - 1) <*> genRandPred (d - 1)
+  , PNot <$> genRandPred (d - 1)
+  ]
+
+compilePred :: RandPred -> MaskExpr ExprRowS
+compilePred (PEqGrp g)   = #grp .== lit g
+compilePred (PGtD a b)   = compileDExpr a .> compileDExpr b
+compilePred (PLtN k)     = #n .< lit k
+compilePred (PAnd p q)   = compilePred p ∧ compilePred q
+compilePred (POr  p q)   = compilePred p ∨ compilePred q
+compilePred (PNot p)     = neg (compilePred p)
+
+compileDExpr :: RandDExpr -> Expr ExprRowS Double
+compileDExpr RX          = #x
+compileDExpr RY          = #y
+compileDExpr RN          = dbl #n
+compileDExpr (RLit d)    = lit d
+compileDExpr (RAdd a b)  = compileDExpr a + compileDExpr b
+compileDExpr (RSub a b)  = compileDExpr a - compileDExpr b
+compileDExpr (RMul a b)  = compileDExpr a * compileDExpr b
+compileDExpr (RAbs a)    = abs (compileDExpr a)
+compileDExpr (RNeg a)    = negate (compileDExpr a)
+compileDExpr (RIf c a b) = ifMask (compilePred c) (compileDExpr a) (compileDExpr b)
+
+evalOraclePred :: RandPred -> CassavaExprRow -> Bool
+evalOraclePred (PEqGrp g)   r = cerGrp r == g
+evalOraclePred (PGtD a b)   r = evalOracleDExpr a r > evalOracleDExpr b r
+evalOraclePred (PLtN k)     r = cerN r < k
+evalOraclePred (PAnd p q)   r = evalOraclePred p r && evalOraclePred q r
+evalOraclePred (POr  p q)   r = evalOraclePred p r || evalOraclePred q r
+evalOraclePred (PNot p)     r = not (evalOraclePred p r)
+
+evalOracleDExpr :: RandDExpr -> CassavaExprRow -> Double
+evalOracleDExpr RX          r = cerX r
+evalOracleDExpr RY          r = cerY r
+evalOracleDExpr RN          r = fromIntegral (cerN r)
+evalOracleDExpr (RLit d)    _ = d
+evalOracleDExpr (RAdd a b)  r = evalOracleDExpr a r + evalOracleDExpr b r
+evalOracleDExpr (RSub a b)  r = evalOracleDExpr a r - evalOracleDExpr b r
+evalOracleDExpr (RMul a b)  r = evalOracleDExpr a r * evalOracleDExpr b r
+evalOracleDExpr (RAbs a)    r = abs (evalOracleDExpr a r)
+evalOracleDExpr (RNeg a)    r = negate (evalOracleDExpr a r)
+evalOracleDExpr (RIf c a b) r = if evalOraclePred c r then evalOracleDExpr a r else evalOracleDExpr b r
+
+oracleVariance :: [Double] -> Maybe Double
+oracleVariance xs
+  | n < 2     = Nothing
+  | otherwise =
+      let mu = sum xs / fromIntegral n
+          s2 = sum [(x - mu) * (x - mu) | x <- xs]
+      in Just (s2 / fromIntegral (n - 1))
+  where
+    n = length xs
+
+approxEqD :: Double -> Double -> Bool
+approxEqD a b = abs (a - b) <= 1e-7 * max 1.0 (max (abs a) (abs b))
+
+approxEqMaybeD :: Maybe Double -> Maybe Double -> Bool
+approxEqMaybeD Nothing  Nothing  = True
+approxEqMaybeD (Just a) (Just b) = approxEqD a b
+approxEqMaybeD _        _        = False
+
+encodeCsvField :: T.Text -> BB.Builder
+encodeCsvField t
+  | T.any (\c -> c == ',' || c == '"' || c == '\n' || c == '\r') t =
+      BB.char7 '"' <> BB.stringUtf8 (T.unpack (T.replace "\"" "\"\"" t)) <> BB.char7 '"'
+  | otherwise = BB.stringUtf8 (T.unpack t)
+
+prop_cassavaRandomExprOracle :: Property
+prop_cassavaRandomExprOracle = property $ do
+  nRows <- forAll $ Gen.int (Range.linear 1 200)
+  useCrlf <- forAll Gen.bool
+  useQuotes <- forAll Gen.bool
+  rawRows <- forAll $ Gen.list (Range.singleton nRows) $ do
+    g <- Gen.element ["A", "B", "C", "D"]
+    t <- if useQuotes
+           then Gen.element ["plain", "a,b", "say \"hi\"", "lead space"]
+           else Gen.element ["plain", "alpha", "beta", "gamma"]
+    x <- (\k -> fromIntegral k / 4.0) <$> Gen.int (Range.linear (-100) 100)
+    y <- (\k -> fromIntegral k / 4.0) <$> Gen.int (Range.linear (-100) 100)
+    n <- Gen.int64 (Range.linear (-20) 20)
+    pure (g, t, x, y, n)
+  predAst <- forAll $ genRandPred 2
+  exprAst <- forAll $ genRandDExpr 2
+  let eol = if useCrlf then BB.byteString "\r\n" else BB.char7 '\n'
+      csvBS = LBS.toStrict . BB.toLazyByteString $
+        BB.byteString "grp,tag,x,y,n" <> eol <>
+        foldMap (\(g, t, x, y, n) ->
+          encodeCsvField g <> BB.char7 ',' <>
+          encodeCsvField t <> BB.char7 ',' <>
+          BB.doubleDec x <> BB.char7 ',' <>
+          BB.doubleDec y <> BB.char7 ',' <>
+          BB.int64Dec n <> eol) rawRows
+      q = from @ExprRowS
+        ≫ keep (compilePred predAst)
+        ≫ #val ≔ compileDExpr exprAst
+        ≫ ( (count &&& sumOf #val &&& variance #val &&& stdDev #val &&& topK 3 #val &&& firstDouble #val &&& vectorDouble #val)
+            &&& by #grp (count &&& sumOf #val &&& variance #val &&& stdDev #val &&& topK 3 #val &&& firstDouble #val &&& firstInt64 #n &&& firstText #tag &&& vectorDouble #val)
+          )
+  -- Parse exact same CSV bytes with cassava as our ground-truth oracle!
+  cassavaRows <- case Cassava.decodeByName (LBS.fromStrict csvBS) of
+    Left err       -> annotate ("cassava decode failed: " ++ err) >> failure
+    Right (_, vec) -> pure (V.toList vec)
+  let kept = [(r, evalOracleDExpr exprAst r) | r <- cassavaRows, evalOraclePred predAst r]
+      vals = map snd kept
+      oCnt = length kept
+      oSum = sum vals
+      oVar = oracleVariance vals
+      oStd = sqrt <$> oVar
+      oTop = take 3 (sortBy (\a b -> compare (Down a) (Down b)) vals)
+      oFst = case vals of { (v:_) -> Just v; [] -> Nothing }
+      oVec = VP.fromList vals
+      byMap = M.fromListWith (\new old -> old ++ new) [(cerGrp r, [(r, v)]) | (r, v) <- kept]
+      oGrp = M.map (\xs ->
+               let vs = map snd xs
+                   vVar = oracleVariance vs
+               in ( length xs
+                  , ( sum vs
+                    , ( vVar
+                      , ( sqrt <$> vVar
+                        , ( take 3 (sortBy (\a b -> compare (Down a) (Down b)) vs)
+                          , ( case vs of { (v:_) -> Just v; [] -> Nothing }
+                            , ( case xs of { ((r,_):_) -> Just (cerN r); [] -> Nothing }
+                              , ( case xs of { ((r,_):_) -> Just (cerTag r); [] -> Nothing }
+                                , VP.fromList vs ))))))))
+             ) byMap
+  -- Test both default config AND small-batch (64) multi-batch execution!
+  let cfgSmall = defaultRunConfig { rcBatchSize = 64, rcMinFastPathBytes = 0 }
+  resDefault <- evalIO (run (csvBytes csvBS) q)
+  resSmall   <- evalIO (runWith cfgSmall (csvBytes csvBS) q)
+  forM_ [resDefault, resSmall] $ \res -> case res of
+    Left err -> annotate (show err) >> failure
+    Right ((tCnt, (tSum, (tVar, (tStd, (tTop, (tFst, tVec)))))), tGrp) -> do
+      tCnt === oCnt
+      assert (approxEqD tSum oSum)
+      assert (approxEqMaybeD tVar oVar)
+      assert (approxEqMaybeD tStd oStd)
+      tTop === oTop
+      tFst === oFst
+      tVec === oVec
+      M.keys tGrp === M.keys oGrp
+      forM_ (M.toList oGrp) $ \(gk, (gc, (gs, (gv, (gsd, (gt, (gfD, (gfI, (gfT, gvec))))))))) ->
+        case M.lookup gk tGrp of
+          Nothing -> failure
+          Just (tc, (ts, (tv, (tsd, (tt, (tfD, (tfI, (tfT, tvec)))))))) -> do
+            tc  === gc
+            assert (approxEqD ts gs)
+            assert (approxEqMaybeD tv gv)
+            assert (approxEqMaybeD tsd gsd)
+            tt  === gt
+            tfD === gfD
+            tfI === gfI
+            tfT === gfT
+            tvec === gvec
 
 type RowS =
   '[ "exchange" ::: Text
@@ -331,6 +559,26 @@ unitTests = testGroup "Unit Tests (v2 DSL: Scans, Split, Masked Setters, Joins, 
       case rTake of
         Left e  -> assertBool (show e) False
         Right v -> assertEqual "csvFile taking 5 short-circuit" [0.5, 2.5, 4.5, 6.5, 8.5] (VP.toList v)
+
+  , testCase "All associative Sinks carry dense GroupAgg fast paths & StageMeta metadata" $ do
+      let s1 = count &&& countWhere (#qty .> 0) &&& rate (#qty .> 0)
+               &&& sumOf #price &&& sumInt64Of #qty &&& mean #price
+               &&& variance #price &&& stdDev #price
+               &&& minOf #price &&& maxOf #price &&& vwap #price #qty
+               &&& topK 3 #price &&& firstDouble #price &&& firstInt64 #qty &&& firstText #symbol
+               &&& vectorDouble #price &&& vectorInt64 #qty &&& vectorText #symbol
+               &&& split (#exchange .== "IEX") (count &&& variance #price &&& stdDev #price)
+          _  = from @RowS ≫ s1
+      assertBool "all associative sinks + split carry dense GroupAgg" (sinkHasGroupAgg s1)
+      let qParSafe  = from @RowS ≫ keep (#exchange .== "IEX") ≫ variance #price
+          qSeqOnly  = from @RowS ≫ #chg ≔ #exchange ⨟ changed ≫ count
+          qNeedAll  = from @RowS ≫ emitCsvAll
+      assertEqual "stateless query is ParallelSafe" ParallelSafe (queryParallelism qParSafe)
+      assertEqual "Mealy scan query is SequentialOnly" SequentialOnly (queryParallelism qSeqOnly)
+      assertEqual "emitCsvAll needs all columns" NeedAllCols (queryNeededCols qNeedAll)
+      case queryNeededCols qParSafe of
+        NeedCols cols -> assertBool "projected query tracks needed columns" ("exchange" `elem` cols && "price" `elem` cols)
+        NeedAllCols   -> assertBool "expected NeedCols" False
   ]
 
 main :: IO ()
@@ -341,6 +589,7 @@ main = defaultMain $ testGroup "talos-query v2 test suite"
       , testProperty "Unified CSV == NDJSON == Haskell reference oracle" prop_csvNdjsonAndOracleAgree
       , testProperty "Multi-core parallel CSV matches sequential exactly" prop_parallelMatchesSequential
       , testProperty "RunConfig projected SIMD fast path matches full RFC 4180 across batch sizes" prop_fastProjMatchesFullConfig
+      , testProperty "Random CSV + random expression AST matches cassava + Haskell oracle" prop_cassavaRandomExprOracle
       ]
   , unitTests
   ]

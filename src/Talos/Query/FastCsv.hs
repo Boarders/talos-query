@@ -1,31 +1,30 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE CPP #-}
 {-# LANGUAGE MagicHash #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE UnboxedSums #-}
 {-# LANGUAGE UnboxedTuples #-}
 
--- | Zero-copy, Polars-inspired **projected** 128-bit pure-Haskell SIMD CSV
--- scanner & direct @Addr#@ field decoders.
+-- | Zero-copy projected 128-bit pure-Haskell SIMD CSV scanner and direct
+-- @Addr#@ field decoders.
 --
 -- Used automatically by "Talos.Query.Exec.Csv" whenever a CSV slice is
--- quote-free (proven in parallel via @BS.elem@) and the query statically
--- declares its needed columns:
+-- quote-free and the query's required columns are statically known:
 --
--- * __Zero memcpy__: reads 64 bytes per iteration directly from the input
---   'BS.ByteString''s pinned 'ForeignPtr' via @indexWord8X16OffAddr#@.
--- * __Column projection in Stage 1__: writes @(start, end)@ offsets ONLY for
---   the @K@ columns referenced by the query (e.g. 3–4 of 30) into a reused
---   L1\/L2-resident 4,096-row scratch table, skipping unprojected columns in
---   single @POPCNT@ / newline jumps!
--- * __Clinger fast-path IEEE-754 float parsing__: parses <=15-digit decimals
---   with <=22 fractional digits bit-for-bit identically to Eisel-Lemire in
---   ~3 ns via exact @pow10@ division, falling back to @talos-csv@'s Eisel-Lemire
---   for scientific notation or high-precision inputs.
+-- * __Zero copy__: reads 64 bytes per iteration directly from the input
+--   'BS.ByteString''s pinned 'ForeignPtr' via @indexWord8OffAddrAsWord8X16#@.
+-- * __Stage-1 column projection__: records @(start, end)@ offsets only for
+--   the @K@ columns referenced by the query into a reused L1\/L2-resident
+--   batch table, skipping unprojected columns via @POPCNT@ and newline jumps.
+-- * __Clinger fast-path IEEE-754 float parsing__: parses up to 15-digit
+--   decimals with up to 22 fractional digits identically to Eisel-Lemire,
+--   falling back to @talos-csv@'s Eisel-Lemire parser for scientific notation
+--   or high-precision inputs.
 module Talos.Query.FastCsv
-  ( -- * Projected 4,096-row batch source descriptor
+  ( -- * Projected batch source descriptor
     ProjChunk(..)
-    -- * Direct Addr# field decoders (unquoted slices, zero allocation!)
+    -- * Direct Addr# field decoders (unquoted slices)
   , eqAddrShort#
   , hasPrefixAddrShort#
   , isNullAddr#
@@ -64,18 +63,19 @@ import GHC.IO (IO(..))
 import GHC.Prim
 import GHC.ST (ST(..))
 import GHC.Word (Word8(..), Word64(..))
+import Talos.Query.Config (StepFlow(..))
 import Talos.Query.Error (QueryError(..))
 
--- | Compact L1\/L2-resident representation of up to 4,096 unquoted CSV rows
--- containing ONLY the @K@ columns referenced by the query.
+-- | Compact batch representation of up to @pcStride@ unquoted CSV rows
+-- containing only the @K@ columns referenced by the query.
 data ProjChunk = ProjChunk
   { pcForeign :: !(ForeignPtr Word8)      -- ^ keeps backing ByteString alive
   , pcBase    :: !Addr#                   -- ^ pointer to slice byte 0
   , pcColMap  :: !(HM.HashMap T.Text Int) -- ^ colName -> projected slot 0..K-1
-  , pcStarts  :: !(VP.Vector Int32)       -- ^ flat [slot * stride + row] start offsets!
-  , pcEnds    :: !(VP.Vector Int32)       -- ^ flat [slot * stride + row] end offsets!
-  , pcStride  :: !Int                     -- ^ 4096 (columnar SOA layout for L1 prefetch!)
-  , pcRows    :: !Int                     -- ^ number of rows in this batch (<= 4096)
+  , pcStarts  :: !(VP.Vector Int32)       -- ^ flat [slot * stride + row] start offsets
+  , pcEnds    :: !(VP.Vector Int32)       -- ^ flat [slot * stride + row] end offsets
+  , pcStride  :: !Int                     -- ^ batch stride (columnar SOA layout)
+  , pcRows    :: !Int                     -- ^ number of rows in this batch (<= pcStride)
   }
 
 --------------------------------------------------------------------------------
@@ -291,6 +291,26 @@ parseBoolAddr# base# s# e# =
 -- 2. Pure-Haskell 128-Bit SIMD Zero-Copy Projected CSV Scanner!
 --------------------------------------------------------------------------------
 
+#if __GLASGOW_HASKELL__ < 1000
+-- Editor-only shim (cabal.project.hls builds with GHC 9.14 for HLS): GHC 10
+-- adds bitwise primops on Word8X16#; define them lane by lane so this module
+-- typechecks. Not used by the real GHC 10 build.
+andWord8X16#, orWord8X16#, xorWord8X16# :: Word8X16# -> Word8X16# -> Word8X16#
+andWord8X16# = lanewise8X16# andWord8#
+orWord8X16#  = lanewise8X16# orWord8#
+xorWord8X16# = lanewise8X16# xorWord8#
+
+lanewise8X16# :: (Word8# -> Word8# -> Word8#) -> Word8X16# -> Word8X16# -> Word8X16#
+lanewise8X16# f x y =
+  case unpackWord8X16# x of
+    (# a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15 #) ->
+      case unpackWord8X16# y of
+        (# b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15 #) ->
+          packWord8X16#
+            (# f a0 b0, f a1 b1, f a2 b2, f a3 b3, f a4 b4, f a5 b5, f a6 b6, f a7 b7
+             , f a8 b8, f a9 b9, f a10 b10, f a11 b11, f a12 b12, f a13 b13, f a14 b14, f a15 b15 #)
+#endif
+
 {-# INLINE splat16# #-}
 splat16# :: Word# -> Word8X16#
 splat16# w = broadcastWord8X16# (wordToWord8# w)
@@ -344,26 +364,25 @@ validBlockMask# byteOff# rawLen# =
        else subWord64# (uncheckedShiftL64# (w64# 1) rem#) (w64# 1)
 
 -- | Stream a quote-free CSV 'BS.ByteString' slice directly from its pinned
--- 'ForeignPtr' (ZERO memcpy!) in 4,096-row 'ProjChunk' batches containing ONLY
--- the columns listed in @projCols@, invoking @onBatch@ for each batch.
+-- 'ForeignPtr' in 'ProjChunk' batches containing only the projected columns,
+-- invoking @onBatch@ for each batch.
 --
--- Reuses ONE compact L1\/L2-resident @(starts, ends)@ buffer per worker thread
--- (e.g. 4,096 × 4 × 8 = 128 KB instead of 500+ MB!) and skips runs of unprojected
--- columns in single @POPCNT@ / newline jumps!
+-- Reuses one compact @(starts, ends)@ buffer per worker thread and skips runs
+-- of unprojected columns via @POPCNT@ and newline jumps.
 scanProjectedSlice
   :: forall st acc. COpts.CsvOptions
   -> HM.HashMap T.Text Int          -- ^ colName -> projected slot 0..K-1
   -> VP.Vector Int                  -- ^ colToSlot[colIdx] = slot (>=0) or -1, len = maxCol+1
   -> VP.Vector Int                  -- ^ nextNeeded[colIdx] = smallest needed col >= colIdx
   -> Int                            -- ^ K = number of projected columns
-  -> Int                            -- ^ batchSize (4096)
+  -> Int                            -- ^ batchSize (e.g. 4096)
   -> BS.ByteString                  -- ^ quote-free CSV body slice
   -> st
   -> acc
-  -> (st -> acc -> ProjChunk -> Either QueryError (st, acc, Bool))
-  -> IO (Either QueryError (st, acc, Bool))
+  -> (st -> acc -> ProjChunk -> Either QueryError (st, acc, StepFlow))
+  -> IO (Either QueryError (st, acc, StepFlow))
 scanProjectedSlice opts colMap colToSlot nextNeeded numProj batchSize bs st0 acc0 onBatch
-  | BS.null bs = pure (Right (st0, acc0, True))
+  | BS.null bs = pure (Right (st0, acc0, Continue))
   | otherwise = do
       let !(BSI.BS fptr bsLen) = bs
           !maxCol  = VP.length colToSlot - 1
@@ -403,8 +422,8 @@ scanProjectedSlice opts colMap colToSlot nextNeeded numProj batchSize bs st0 acc
                           else pure ()
                 else pure ()
 
-            -- Main 64-byte SIMD block loop!
-            goBlock :: Int -> Int -> Int -> Int -> st -> acc -> IO (Either QueryError (st, acc, Bool))
+            -- Main 64-byte SIMD block loop.
+            goBlock :: Int -> Int -> Int -> Int -> st -> acc -> IO (Either QueryError (st, acc, StepFlow))
             goBlock !byteOff !row !col !fStart !st !acc
               | byteOff >= bsLen =
                   -- Handle trailing non-empty final row without '\n'
@@ -422,7 +441,7 @@ scanProjectedSlice opts colMap colToSlot nextNeeded numProj batchSize bs st0 acc
                         case eRes of
                           Left err             -> pure (Left err)
                           Right (st', a', c')  -> pure (Right (st', a', c'))
-                      else pure (Right (st, acc, True))
+                      else pure (Right (st, acc, Continue))
               | otherwise = do
                   let !(I# bo#) = byteOff
                   !(W64# dMask#, W64# lMask#) <-
@@ -523,9 +542,8 @@ scanProjectedSlice opts colMap colToSlot nextNeeded numProj batchSize bs st0 acc
                           eRes <- flushBatch row' st acc
                           case eRes of
                             Left err -> pure (Left err)
-                            Right (!st', !acc', !cont)
-                              | cont      -> popStructurals byteOff sRem# lRem# 0 0 (nlPos + 1) st' acc'
-                              | otherwise -> pure (Right (st', acc', False))
+                            Right (!st', !acc', Continue) -> popStructurals byteOff sRem# lRem# 0 0 (nlPos + 1) st' acc'
+                            Right (!st', !acc', Stop)     -> pure (Right (st', acc', Stop))
                         else popStructurals byteOff sRem# lRem# row' 0 (nlPos + 1) st acc
               | otherwise = do
                   let !bit#  = word2Int# (ctz64# sMask#)
@@ -551,9 +569,8 @@ scanProjectedSlice opts colMap colToSlot nextNeeded numProj batchSize bs st0 acc
                               eRes <- flushBatch row' st acc
                               case eRes of
                                 Left err -> pure (Left err)
-                                Right (!st', !acc', !cont)
-                                  | cont      -> popStructurals byteOff sRem# lRem# 0 0 (pos + 1) st' acc'
-                                  | otherwise -> pure (Right (st', acc', False))
+                                Right (!st', !acc', Continue) -> popStructurals byteOff sRem# lRem# 0 0 (pos + 1) st' acc'
+                                Right (!st', !acc', Stop)     -> pure (Right (st', acc', Stop))
                             else popStructurals byteOff sRem# lRem# row' 0 (pos + 1) st acc
                     else do
                       recordCell row col fStart pos

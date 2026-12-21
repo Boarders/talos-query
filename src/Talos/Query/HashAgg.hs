@@ -4,14 +4,13 @@
 {-# LANGUAGE UnboxedSums #-}
 {-# LANGUAGE UnboxedTuples #-}
 
--- | Fast raw-byte open-addressed hash table for vectorized @GROUP BY@ and
+-- | Raw-byte open-addressed hash table for vectorized @GROUP BY@ and
 -- streaming hash-lookup joins.
 --
--- Instead of decoding a new 'T.Text' and traversing a @Data.Map@ tree for
--- every single row, 'RawKeyMap' hashes raw @(ByteArray#, start#, end#)@ CSV
--- slices directly (FNV-1a 64-bit) into a power-of-two linear-probing table and
--- compares against stored 'SBS.ShortByteString' keys with zero allocation.
--- A 'T.Text' key is only materialized **once per distinct group**!
+-- Hashes raw @(ByteArray#, start#, end#)@ CSV slices directly (FNV-1a 64-bit)
+-- into a power-of-two linear-probing table and compares against stored
+-- 'SBS.ShortByteString' keys without per-row 'T.Text' allocation.
+-- Each 'T.Text' key is materialized once per distinct group.
 module Talos.Query.HashAgg
   ( -- * Raw-byte dictionary assigning dense 0-based group IDs
     RawKeyDict(..)

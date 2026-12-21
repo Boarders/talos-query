@@ -15,38 +15,24 @@
 {-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 
--- | Lawvere-style left-to-right diagrammatic query pipelines for @talos-query@ v2.
+-- | Diagrammatic left-to-right query pipelines for @talos-query@.
 --
--- Everything composes from five algebraic building blocks:
+-- Pipelines compose from five algebraic building blocks:
 --
--- 1. __Schema-indexed stages__ ('Stage' @s s'@): transform 4,096-row batches and
---    evolve the compile-time schema ('keep', 'mask', 'with' / '≔' / '=.', '%~', '.~',
---    'omit', 'enrich' / '⋈', 'attach' / '⟕').
+-- 1. __Schema-indexed stages__ ('Stage' @s s'@): transform columnar batches
+--    and evolve the compile-time schema ('keep', 'mask', 'with' \/ '≔' \/ '=.',
+--    '%~', '.~', 'omit', 'enrich' \/ '⋈', 'attach' \/ '⟕').
 -- 2. __Unified single-pass sinks__ ('Sink' @s r@): carry both a flat vectorized
---    kernel AND a zero-allocation dense-array 'GroupAgg' kernel, so the *exact
---    same* combinators ('count', 'sumOf', 'mean', 'vwap', 'rate', '&&&', '↓',
---    'split') work both top-level and inside @by #col (...)@!
--- 3. __Subobject restriction__ ('Restrictable', '↓' / 'on'): restricts either a
---    'Sink' (masked aggregation / 'split') OR a 'Stage' @s s@ (conditional
---    masked optic setter like @#impossible ↓ (#temp_c %~ subtract 5.0)@!).
--- 4. __Fused Mealy scans__ ('ScanExpr', '⨟' / '|>>'): compose stateful streaming
---    scans left-to-right (@#temp_c ⨟ diff ⨟ rollingMean 3@, @segmented #newHall runSum@).
+--    kernel and an optional dense-array 'GroupAgg' kernel, so combinators
+--    ('count', 'sumOf', 'mean', 'variance', 'stdDev', 'vwap', 'rate', 'topK',
+--    '&&&', '↓', 'split') work identically top-level and inside @by #col (...)@.
+-- 3. __Subobject restriction__ ('Restrictable', '↓' \/ 'on'): restricts a
+--    'Sink', 'SinkM', or schema-preserving 'Stage' @s s@ to rows matching a mask.
+-- 4. __Fused Mealy scans__ ('Talos.Query.Expr.ScanOp', '⨟' \/ '|>>'): compose
+--    stateful streaming scans left-to-right across batch boundaries.
 -- 5. __Batch-effectful streaming__ ('StageM', 'SinkM', 'QueryM', 'QueryPlan'):
---    pure 4,096-row loops inside; monadic IO at batch boundaries only
---    ('writeCsvHandle', 'writeNdjsonHandle', 'tapBatchM').
---
--- == Example: The Five-and-a-Half Minute Hallway (House of Leaves)
---
--- @
--- corridorReport :: Query CorridorLog (Map Text ((Int, Maybe Double), (Int, Maybe Double)))
--- corridorReport =
---   from \@CorridorLog
---     ≫ #delta_ft   ≔ #interior_ft - #exterior_ft
---     ≫ #impossible ≔ #delta_ft .> 0.026            -- > 5\/16 of an inch!
---     ≫ #newHall    ≔ #hallway ⨟ changed
---     ≫ #cum_delta  ≔ #delta_ft ⨟ segmented #newHall runSum
---     ≫ by #hallway (split #impossible (count &&& mean #temp_c))
--- @
+--    pure vectorized loops within each batch and monadic effects at batch
+--    boundaries only ('writeCsvHandle', 'writeNdjsonHandle', 'tapBatchM').
 module Talos.Query.Pipeline
   ( -- * Diagrammatic composition ('Pipe', '≫', '|>')
     Pipe(..)
@@ -57,11 +43,13 @@ module Talos.Query.Pipeline
   , Query(..)
   , from
   , fromAny
-  , query
-  , queryUntyped
   , idStage
-  , allRows
   , sinkQuery
+  , stageMeta
+  , sinkCols
+  , sinkHasGroupAgg
+  , queryNeededCols
+  , queryParallelism
     -- * Plan-time configuration ('QueryPlan')
   , QueryPlan
   , askPlan
@@ -79,8 +67,6 @@ module Talos.Query.Pipeline
   , writeNdjsonHandle
     -- * Filtering & windowing
   , keep
-  , where_
-  , filtered
   , nonNull
   , taking
   , dropping
@@ -90,14 +76,6 @@ module Talos.Query.Pipeline
   , (=.)
   , with
   , mask
-  , withDouble
-  , withInt64
-  , withText
-  , withMask
-    -- * Legacy stateful scan stage helpers
-  , scanDouble
-  , scanInt64
-  , scanSegmentedDouble
     -- * Optic setters & schema projection ('%~', '.~', 'over', 'set', 'omit', 'amend')
   , SettableCol(..)
   , (%~)
@@ -105,20 +83,12 @@ module Talos.Query.Pipeline
   , over
   , set
   , omit
-  , dropCol
   , amend
-  , overDouble
-  , overInt64
-  , overText
-  , setDouble
-  , setInt64
-  , setText
     -- * Subobject restriction ('Restrictable', '↓', 'on', 'split', 'branch')
   , Restrictable(..)
   , (↓)
   , split
   , branch
-  , partitionBy
     -- * Schema-typed O(1) hash joins ('enrich' / '⋈', 'attach' / '⟕', 'Pick')
   , enrich
   , (⋈)
@@ -130,13 +100,9 @@ module Talos.Query.Pipeline
   , (<+>)
   , enrichWith
   , attachWith
-  , semiJoin
-  , antiJoin
-  , innerJoin
-  , leftJoin
     -- * Nested JSON object lens ('zoom')
   , zoom
-    -- * Unified single-pass Sinks & GROUP BY ('by', 'byHash', 'countBy')
+    -- * Unified single-pass sinks (flat & grouped)
   , (&&&)
   , count
   , countWhere
@@ -145,19 +111,14 @@ module Talos.Query.Pipeline
   , sumWhere
   , sumInt64Of
   , mean
-  , meanOf
   , meanWhere
   , variance
-  , varianceOf
   , stdDev
-  , stdDevOf
   , minOf
   , maxOf
   , vwap
-  , vwapOf
   , vwapWhere
   , topK
-  , topKOf
   , firstDouble
   , firstInt64
   , firstText
@@ -165,21 +126,11 @@ module Talos.Query.Pipeline
   , vectorInt64
   , vectorText
   , compressDouble
-  , GroupAgg(..)
+    -- * Grouped aggregation ('by', 'byHash', 'countBy', 'GroupAgg')
   , by
   , byHash
   , countBy
-    -- * Legacy GroupAgg aliases (prefer unified Sinks directly inside 'by')
-  , gCount
-  , gCountWhere
-  , gRate
-  , gSum
-  , gSumInt64
-  , gMean
-  , gVwap
-  , gMin
-  , gMax
-  , gPair
+  , GroupAgg(..)
     -- * Streaming CSV & NDJSON emitters
   , OutCol(..)
   , EmitCol(..)
@@ -188,11 +139,7 @@ module Talos.Query.Pipeline
   , toCsv
   , toNdjson
   , emitCsvAll
-  , emitCsv
-  , emitEditedCsv
-  , emitNdjson
     -- * Batch execution helpers
-  , queryNeededCols
   , runBatches
   , runBatchesM
   ) where
@@ -232,9 +179,11 @@ import Talos.Query.Batch
   , csvRowRawCell, evalBoolMask, evalInt64MaskCaching, readColDouble
   , readColInt64, readColText, zoomBatchFrame
   )
+import Talos.Query.Config
+  ( ColProjection(..), Parallelism(..), StageMeta(..), StepFlow(..) )
 import Talos.Query.Error (QueryError(..))
 import Talos.Query.Expr
-  ( ColExprType(..), Expr(..), MaskExpr, ScanInputTag(..), directColName
+  ( ColExprType(..), Expr(..), MaskExpr, directColName
   , evalDouble, evalInt64, evalMask, evalOptDouble, evalOptInt64, evalOptText
   , evalText, exprCols, runBoolOnBoxed, runSingleBatchBoolScan
   , runSingleBatchPrimScan, runSingleBatchSegBoolScan
@@ -243,74 +192,85 @@ import Talos.Query.Expr
 import Talos.Query.HashAgg
   ( assignCsvGroupIds, assignTextGroupIds, dictKeysShort, newRawKeyDict )
 import Talos.Query.Join
-  ( RefTable(..), applyInnerJoin, applyLeftJoin, probeSemiMask )
+  ( RefTable(..), applyInnerJoin, applyLeftJoin )
 import Talos.Query.Mask
-  ( Boolean(..), Mask(..), maskAnd, maskAndNot, maskAny, maskCompressBoxed
+  ( Boolean(..), Mask(..), maskAnd, maskAndNot, maskCompressBoxed
   , maskCompressPrim, maskCount, maskDotDoubleInt64, maskFalse, maskMaxDouble
   , maskMinDouble, maskNone, maskOr, maskSelectBoxed, maskSelectPrim
   , maskSumDouble, maskSumInt64, maskTest, maskWelfordDouble, neg, wordCountFor
   )
-import Talos.Query.Scan (StatefulScan(..), changed, segmentedScan)
+import Talos.Query.Scan (StatefulScan(..), changed)
 import Talos.Query.Schema
   ( type (:::), AnySchema, AppendSchema, DropSchema, ExtendSchema, Json, JoinSchema
-  , Label(..), LeftJoinSchema, MaybeWrapSchema, ResolveCol, RowProxy(..)
-  , labelText
+  , Label(..), LeftJoinSchema, MaybeWrapSchema, ResolveCol, labelText
   )
 
 --------------------------------------------------------------------------------
 -- 1. Core Indexed Types: Stage s s', Unified Sink s r, Query s r
 --------------------------------------------------------------------------------
 
-mergeCols :: Maybe [T.Text] -> Maybe [T.Text] -> Maybe [T.Text]
-mergeCols (Just a) (Just b) = Just (a ++ b)
-mergeCols _        _        = Nothing
+-- | Extract the static execution metadata of a 'Stage'.
+{-# INLINE stageMeta #-}
+stageMeta :: Stage s s' -> StageMeta
+stageMeta (Stage meta _ _) = meta
 
--- | Report the static set of CSV column names referenced by a 'Query'
--- (@Nothing@ if the query inspects all columns, e.g. 'emitCsvAll').
-queryNeededCols :: Query s r -> Maybe [T.Text]
-queryNeededCols (Query (Stage _ sc _ _) (Sink _ _ _ _ _ skc)) = mergeCols sc skc
+-- | Extract the static column projection of a 'Sink'.
+{-# INLINE sinkCols #-}
+sinkCols :: Sink s r -> ColProjection
+sinkCols (Sink _ _ _ _ _ cols) = cols
 
--- | A schema-indexed streaming transformation over 4,096-row 'BatchFrame's.
--- Tracks whether the stage is stateless (safe for multi-core parallel execution),
--- which input columns it references (enabling Polars-style projected SIMD CSV
--- scanning), and supports early short-circuiting (@Bool = False@).
+-- | Returns 'True' when a 'Sink' carries a dense-array 'GroupAgg' kernel
+-- (enabling the zero-allocation fast path inside 'by' and 'byHash').
+{-# INLINE sinkHasGroupAgg #-}
+sinkHasGroupAgg :: Sink s r -> Bool
+sinkHasGroupAgg (Sink _ _ _ _ (Just _) _) = True
+sinkHasGroupAgg (Sink _ _ _ _ Nothing  _) = False
+
+-- | Static column-projection requirement of a 'Query'.
+{-# INLINE queryNeededCols #-}
+queryNeededCols :: Query s r -> ColProjection
+queryNeededCols (Query (Stage meta _ _) (Sink _ _ _ _ _ skc)) = smCols meta <> skc
+
+-- | Static parallelism capability of a 'Query'.
+{-# INLINE queryParallelism #-}
+queryParallelism :: Query s r -> Parallelism
+queryParallelism (Query (Stage meta _ _) _) = smParallel meta
+
+-- | A schema-indexed streaming transformation over columnar 'BatchFrame's.
+-- Tracks static execution metadata ('StageMeta') and supports early
+-- short-circuiting via 'StepFlow'.
 data Stage (s :: [Type]) (s' :: [Type]) = forall st. Stage
-  !Bool                                                        -- ^ stateless / parallel-safe?
-  !(Maybe [T.Text])                                            -- ^ projected columns (Nothing = all)
-  !st                                                          -- ^ initial cross-batch state
-  !(st -> BatchFrame -> Either QueryError (st, BatchFrame, Bool))
+  !StageMeta
+  !st
+  !(st -> BatchFrame -> Either QueryError (st, BatchFrame, StepFlow))
 
 -- | Identity morphism on streams.
 {-# INLINE idStage #-}
 idStage :: Stage s s
-idStage = Stage True (Just []) () (\() bf -> Right ((), bf, True))
-
--- | Readable alias for 'idStage'.
-{-# INLINE allRows #-}
-allRows :: Stage s s
-allRows = idStage
+idStage = Stage mempty () (\() bf -> Right ((), bf, Continue))
 
 -- | Start a compile-time schema-checked pipeline:
--- @from \@CorridorLog ≫ keep (#interior_ft .> #exterior_ft) ≫ count@.
+-- @from \@MySchema ≫ keep (#a .> #b) ≫ count@.
 {-# INLINE from #-}
 from :: forall s. Stage s s
 from = idStage
 
--- | Start a gradual/untyped exploratory pipeline (every @#col@ resolves dynamically).
+-- | Start a gradual\/untyped exploratory pipeline where column labels resolve
+-- dynamically at runtime.
 {-# INLINE fromAny #-}
 fromAny :: Stage AnySchema AnySchema
 fromAny = idStage
 
 -- | Diagrammatic left-to-right composition of two schema-indexed stages.
 composeStage :: Stage s1 s2 -> Stage s2 s3 -> Stage s1 s3
-composeStage (Stage p1 c1 s10 step1) (Stage p2 c2 s20 step2) =
-  Stage (p1 && p2) (mergeCols c1 c2) (s10, s20) $ \(!st1, !st2) bf -> do
-    (st1', bf1, cont1) <- step1 st1 bf
+composeStage (Stage m1 s10 step1) (Stage m2 s20 step2) =
+  Stage (m1 <> m2) (s10, s20) $ \(!st1, !st2) bf -> do
+    (st1', bf1, flow1) <- step1 st1 bf
     if maskNone (bfActive bf1)
-      then Right ((st1', st2), bf1, cont1)
+      then Right ((st1', st2), bf1, flow1)
       else do
-        (st2', bf2, cont2) <- step2 st2 bf1
-        Right ((st1', st2'), bf2, cont1 && cont2)
+        (st2', bf2, flow2) <- step2 st2 bf1
+        Right ((st1', st2'), bf2, flow1 <> flow2)
 
 instance Category Stage where
   {-# INLINE id #-}
@@ -362,16 +322,17 @@ onGroupAgg me (GroupAgg z red merge done) =
 
 -- | A unified single-pass streaming terminal consumer with:
 --
--- * associative state merge (single-pass 'Applicative'/'&&&' AND multi-core parallel!),
--- * an optional dense-array 'GroupAgg' kernel so the *exact same* 'Sink' runs at
---   full zero-allocation speed both top-level and inside @by #col (...)@!
+-- * associative state merge (supporting single-pass 'Applicative'\/'&&&' and
+--   multi-core parallel execution),
+-- * an optional dense-array 'GroupAgg' kernel so the same 'Sink' runs at full
+--   vectorized speed both top-level and inside @by #col (...)@.
 data Sink (s :: [Type]) r = forall acc. Sink
   !acc                                          -- ^ initial accumulator
-  !(acc -> BatchFrame -> Either QueryError acc) -- ^ ingest one 4,096-row batch
-  !(acc -> acc -> acc)                          -- ^ associative parallel merge
+  !(acc -> BatchFrame -> Either QueryError acc) -- ^ ingest one batch
+  !(acc -> acc -> acc)                          -- ^ associative merge
   !(acc -> r)                                   -- ^ finalize
-  !(Maybe (GroupAgg s r))                       -- ^ optional dense-array GROUP BY kernel
-  !(Maybe [T.Text])                             -- ^ projected columns (Nothing = all)
+  !(Maybe (GroupAgg s r))                       -- ^ optional dense GROUP BY kernel
+  !ColProjection                                -- ^ required input columns
 
 instance Functor (Sink s) where
   {-# INLINE fmap #-}
@@ -379,7 +340,7 @@ instance Functor (Sink s) where
 
 instance Applicative (Sink s) where
   {-# INLINE pure #-}
-  pure r = Sink () (\() _ -> Right ()) (\() () -> ()) (\() -> r) (Just (pure r)) (Just [])
+  pure r = Sink () (\() _ -> Right ()) (\() () -> ()) (\() -> r) (Just (pure r)) mempty
   {-# INLINE (<*>) #-}
   Sink f0 stepF mergeF doneF mGAF cF <*> Sink a0 stepA mergeA doneA mGAA cA =
     Sink (f0, a0)
@@ -390,18 +351,18 @@ instance Applicative (Sink s) where
          (\(!sf1, !sa1) (!sf2, !sa2) -> (mergeF sf1 sf2, mergeA sa1 sa2))
          (\(!sf, !sa) -> doneF sf (doneA sa))
          ((<*>) <$> mGAF <*> mGAA)
-         (mergeCols cF cA)
+         (cF <> cA)
 
--- | Lawvere product pairing: run two independent sinks in ONE streaming pass!
--- Works both top-level AND inside @by #col (count &&& vwap #price #qty)@!
+-- | Product pairing: run two independent sinks in one streaming pass.
+-- Works both top-level and inside @by #col (count &&& vwap #price #qty)@.
 infixr 3 &&&
 {-# INLINE (&&&) #-}
 (&&&) :: Sink s a -> Sink s b -> Sink s (a, b)
 s1 &&& s2 = (,) <$> s1 <*> s2
 
 -- | Complete executable streaming query starting at schema @s@ and producing @r@.
--- Intermediate schema evolutions from @:=@, @mask@, @omit@, or @enrich@ are
--- existentially hidden so callers see clean @Query InputSchema Result@ types!
+-- Intermediate schema evolutions from '≔', 'mask', 'omit', or 'enrich' are
+-- existentially hidden so callers see @Query InputSchema Result@.
 data Query (s :: [Type]) r = forall sMid. Query !(Stage s sMid) !(Sink sMid r)
 
 instance Functor (Query s) where
@@ -412,23 +373,12 @@ instance Functor (Query s) where
 sinkQuery :: Sink s r -> Query s r
 sinkQuery = Query idStage
 
--- | Legacy RowProxy helper for @OverloadedRecordDot@ users.
-{-# INLINE query #-}
-query :: forall s r. (RowProxy s -> Query s r) -> Query s r
-query f = f (RowProxy @s)
-
--- | Legacy untyped RowProxy helper.
-{-# INLINE queryUntyped #-}
-queryUntyped :: (RowProxy AnySchema -> Query AnySchema r) -> Query AnySchema r
-queryUntyped f = f (RowProxy @AnySchema)
-
 --------------------------------------------------------------------------------
 -- 2. Plan-Time Configuration ('QueryPlan') & Batch-Effectful Layer ('StageM'/'SinkM')
 --------------------------------------------------------------------------------
 
--- | Plan-time configuration reader: build a pure 'Query' from runtime config
--- (thresholds, reference tables, key sets) before streaming begins — zero
--- overhead inside the hot 4,096-row loop!
+-- | Plan-time configuration reader: build a pure 'Query' from runtime
+-- configuration (thresholds, reference tables, key sets) before streaming begins.
 type QueryPlan env s r = env -> Query s r
 
 {-# INLINE askPlan #-}
@@ -439,14 +389,14 @@ askPlan = id
 runPlan :: env -> QueryPlan env s r -> Query s r
 runPlan env qp = qp env
 
--- | A batch-level monadic streaming stage: pure vectorized loops inside each
--- 4,096-row batch, monadic effects @m@ at batch boundaries only.
+-- | A batch-level monadic streaming stage: pure vectorized loops within each
+-- batch, monadic effects @m@ at batch boundaries only.
 data StageM m (s :: [Type]) (s' :: [Type]) = forall st. StageM
   !st
-  !(st -> BatchFrame -> m (Either QueryError (st, BatchFrame, Bool)))
+  !(st -> BatchFrame -> m (Either QueryError (st, BatchFrame, StepFlow)))
 
--- | A batch-level monadic streaming sink (e.g. streaming CSV/NDJSON directly to
--- a 'Handle' in constant memory).
+-- | A batch-level monadic streaming sink (for example, streaming CSV or NDJSON
+-- directly to a 'Handle' in bounded memory).
 data SinkM m (s :: [Type]) r = forall acc. SinkM
   !acc
   !(acc -> BatchFrame -> m (Either QueryError acc))
@@ -463,7 +413,7 @@ instance Functor m => Functor (QueryM m s) where
 
 {-# INLINE liftStage #-}
 liftStage :: Applicative m => Stage s s' -> StageM m s s'
-liftStage (Stage _ _ st0 step) = StageM st0 (\st bf -> pure (step st bf))
+liftStage (Stage _ st0 step) = StageM st0 (\st bf -> pure (step st bf))
 
 {-# INLINE liftSink #-}
 liftSink :: Applicative m => Sink s r -> SinkM m s r
@@ -479,29 +429,29 @@ composeStageM (StageM s10 step1) (StageM s20 step2) =
     r1 <- step1 st1 bf
     case r1 of
       Left err -> pure (Left err)
-      Right (st1', bf1, cont1) ->
+      Right (st1', bf1, flow1) ->
         if maskNone (bfActive bf1)
-          then pure (Right ((st1', st2), bf1, cont1))
+          then pure (Right ((st1', st2), bf1, flow1))
           else do
             r2 <- step2 st2 bf1
             case r2 of
               Left err -> pure (Left err)
-              Right (st2', bf2, cont2) ->
-                pure (Right ((st1', st2'), bf2, cont1 && cont2))
+              Right (st2', bf2, flow2) ->
+                pure (Right ((st1', st2'), bf2, flow1 <> flow2))
 
--- | Transform each active 4,096-row batch in monad @m@.
+-- | Transform each active batch in monad @m@.
 mapBatchM :: Monad m => (BatchFrame -> m (Either QueryError BatchFrame)) -> StageM m s s
 mapBatchM f = StageM () $ \() bf -> do
   res <- f bf
   pure $ case res of
     Left err  -> Left err
-    Right bf' -> Right ((), bf', True)
+    Right bf' -> Right ((), bf', Continue)
 
--- | Observe each active 4,096-row batch for logging/metrics without modifying rows.
+-- | Observe each active batch for logging or metrics without modifying rows.
 tapBatchM :: Monad m => (BatchFrame -> m ()) -> StageM m s s
 tapBatchM f = StageM () $ \() bf -> do
   f bf
-  pure (Right ((), bf, True))
+  pure (Right ((), bf, Continue))
 
 --------------------------------------------------------------------------------
 -- 3. Type-Directed Lawvere Diagrammatic Composition ('Pipe', '≫', '|>')
@@ -580,30 +530,21 @@ infixl 1 |>
 -- 4. Filtering & Windowing Stages
 --------------------------------------------------------------------------------
 
--- | Filter rows by a vectorized bitmask predicate ('MaskExpr'):
--- @keep (#interior_ft .> #exterior_ft ∧ has #explorer)@.
+-- | Filter rows by a vectorized bitmask predicate ('MaskExpr').
 keep :: MaskExpr s -> Stage s s
-keep me = Stage True (Just (exprCols me)) () $ \() bf ->
+keep me = Stage (StageMeta ParallelSafe (NeedCols (exprCols me))) () $ \() bf ->
   if maskNone (bfActive bf)
-    then Right ((), bf, True)
+    then Right ((), bf, Continue)
     else case me of
       MPredInt64 (EColInt64 name) p -> do
         (m, mv) <- evalInt64MaskCaching name p bf
         let !der' = case mv of
                       Just v  -> HM.insert name (ColInt64 v) (bfDerived bf)
                       Nothing -> bfDerived bf
-        Right ((), bf { bfActive = maskAnd (bfActive bf) m, bfDerived = der' }, True)
+        Right ((), bf { bfActive = maskAnd (bfActive bf) m, bfDerived = der' }, Continue)
       _ -> do
         m <- evalMask me bf
-        Right ((), bf { bfActive = maskAnd (bfActive bf) m }, True)
-
--- | SQL-style alias for 'keep'.
-where_ :: MaskExpr s -> Stage s s
-where_ = keep
-
--- | Optics-style alias for 'keep'.
-filtered :: MaskExpr s -> Stage s s
-filtered = keep
+        Right ((), bf { bfActive = maskAnd (bfActive bf) m }, Continue)
 
 -- | Keep only rows where the named column is non-null / non-empty.
 nonNull :: Expr s a -> Stage s s
@@ -611,33 +552,34 @@ nonNull e = case directColName e of
   Just n  -> keep (MNonEmpty n)
   Nothing -> idStage
 
--- | Keep only the first @k@ active rows across batches and short-circuit immediately!
+-- | Keep only the first @k@ active rows across batches and stop streaming
+-- once the limit is reached.
 taking :: Int -> Stage s s
-taking k0 = Stage False (Just []) (max 0 k0) $ \remK bf ->
+taking k0 = Stage (StageMeta SequentialOnly mempty) (max 0 k0) $ \remK bf ->
   if remK <= 0
-    then Right (0, bf { bfActive = maskFalse (bfLen bf) }, False)
+    then Right (0, bf { bfActive = maskFalse (bfLen bf) }, Stop)
     else
       let !act = bfActive bf
           !cnt = maskCount act
       in if cnt <= remK
            then let !rem' = remK - cnt
-                in Right (rem', bf, rem' > 0)
+                in Right (rem', bf, if rem' > 0 then Continue else Stop)
            else let !m' = takeFirstKMask remK act
-                in Right (0, bf { bfActive = m' }, False)
+                in Right (0, bf { bfActive = m' }, Stop)
 
 -- | Drop the first @k@ active rows across batches.
 dropping :: Int -> Stage s s
-dropping k0 = Stage False (Just []) (max 0 k0) $ \remDrop bf ->
+dropping k0 = Stage (StageMeta SequentialOnly mempty) (max 0 k0) $ \remDrop bf ->
   if remDrop <= 0
-    then Right (0, bf, True)
+    then Right (0, bf, Continue)
     else
       let !act = bfActive bf
           !cnt = maskCount act
       in if cnt <= remDrop
-           then Right (remDrop - cnt, bf { bfActive = maskFalse (bfLen bf) }, True)
+           then Right (remDrop - cnt, bf { bfActive = maskFalse (bfLen bf) }, Continue)
            else let !dropM = takeFirstKMask remDrop act
                     !keepM = maskAndNot act dropM
-                in Right (0, bf { bfActive = keepM }, True)
+                in Right (0, bf { bfActive = keepM }, Continue)
 
 takeFirstKMask :: Int -> Mask -> Mask
 takeFirstKMask k0 (Mask n ws) =
@@ -702,115 +644,93 @@ mask lbl me = bindExprStage (labelText lbl) me
 
 instance BindColVal Double where
   bindExprStage name expr =
-    let !req = Just (exprCols expr)
+    let !req = NeedCols (exprCols expr)
     in case expr of
       EScan tag src (StatefulScan s0 step) ->
-        Stage False req s0 $ \st bf -> do
+        Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
           (st', v) <- runSingleBatchPrimScan tag src st step bf 0.0
-          Right (st', bf { bfDerived = HM.insert name (ColDouble v) (bfDerived bf) }, True)
+          Right (st', bf { bfDerived = HM.insert name (ColDouble v) (bfDerived bf) }, Continue)
       EScanSeg tag me src (StatefulScan s0 step) ->
-        Stage False req s0 $ \st bf -> do
+        Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
           bMask <- evalMask me bf
           (st', v) <- runSingleBatchSegPrimScan tag bMask src st step bf 0.0
-          Right (st', bf { bfDerived = HM.insert name (ColDouble v) (bfDerived bf) }, True)
+          Right (st', bf { bfDerived = HM.insert name (ColDouble v) (bfDerived bf) }, Continue)
       EScanRst tag kExpr src (StatefulScan s0 stepS) ->
         case changed of
           StatefulScan c0 stepC ->
-            Stage False req (c0, s0) $ \(!stC, !stS) bf -> do
+            Stage (StageMeta SequentialOnly req) (c0, s0) $ \(!stC, !stS) bf -> do
               kv <- evalText kExpr bf
               let (!stC', !bMask) = runBoolOnBoxed (bfActive bf) kv stC stepC
               (stS', v) <- runSingleBatchSegPrimScan tag bMask src stS stepS bf 0.0
-              Right ((stC', stS'), bf { bfDerived = HM.insert name (ColDouble v) (bfDerived bf) }, True)
+              Right ((stC', stS'), bf { bfDerived = HM.insert name (ColDouble v) (bfDerived bf) }, Continue)
       _ ->
-        Stage True req () $ \() bf -> do
+        Stage (StageMeta ParallelSafe req) () $ \() bf -> do
           v <- evalDouble expr bf
-          Right ((), bf { bfDerived = HM.insert name (ColDouble v) (bfDerived bf) }, True)
+          Right ((), bf { bfDerived = HM.insert name (ColDouble v) (bfDerived bf) }, Continue)
 
 instance BindColVal Int64 where
   bindExprStage name expr =
-    let !req = Just (exprCols expr)
+    let !req = NeedCols (exprCols expr)
     in case expr of
       EScan tag src (StatefulScan s0 step) ->
-        Stage False req s0 $ \st bf -> do
+        Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
           (st', v) <- runSingleBatchPrimScan tag src st step bf 0
-          Right (st', bf { bfDerived = HM.insert name (ColInt64 v) (bfDerived bf) }, True)
+          Right (st', bf { bfDerived = HM.insert name (ColInt64 v) (bfDerived bf) }, Continue)
       EScanSeg tag me src (StatefulScan s0 step) ->
-        Stage False req s0 $ \st bf -> do
+        Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
           bMask <- evalMask me bf
           (st', v) <- runSingleBatchSegPrimScan tag bMask src st step bf 0
-          Right (st', bf { bfDerived = HM.insert name (ColInt64 v) (bfDerived bf) }, True)
+          Right (st', bf { bfDerived = HM.insert name (ColInt64 v) (bfDerived bf) }, Continue)
       EScanRst tag kExpr src (StatefulScan s0 stepS) ->
         case changed of
           StatefulScan c0 stepC ->
-            Stage False req (c0, s0) $ \(!stC, !stS) bf -> do
+            Stage (StageMeta SequentialOnly req) (c0, s0) $ \(!stC, !stS) bf -> do
               kv <- evalText kExpr bf
               let (!stC', !bMask) = runBoolOnBoxed (bfActive bf) kv stC stepC
               (stS', v) <- runSingleBatchSegPrimScan tag bMask src stS stepS bf 0
-              Right ((stC', stS'), bf { bfDerived = HM.insert name (ColInt64 v) (bfDerived bf) }, True)
+              Right ((stC', stS'), bf { bfDerived = HM.insert name (ColInt64 v) (bfDerived bf) }, Continue)
       _ ->
-        Stage True req () $ \() bf -> do
+        Stage (StageMeta ParallelSafe req) () $ \() bf -> do
           v <- evalInt64 expr bf
-          Right ((), bf { bfDerived = HM.insert name (ColInt64 v) (bfDerived bf) }, True)
+          Right ((), bf { bfDerived = HM.insert name (ColInt64 v) (bfDerived bf) }, Continue)
 
 instance BindColVal T.Text where
-  bindExprStage name expr = Stage True (Just (exprCols expr)) () $ \() bf -> do
+  bindExprStage name expr = Stage (StageMeta ParallelSafe (NeedCols (exprCols expr))) () $ \() bf -> do
     v <- evalText expr bf
-    Right ((), bf { bfDerived = HM.insert name (ColText v) (bfDerived bf) }, True)
+    Right ((), bf { bfDerived = HM.insert name (ColText v) (bfDerived bf) }, Continue)
 
 instance BindColVal Bool where
   bindExprStage name expr =
-    let !req = Just (exprCols expr)
+    let !req = NeedCols (exprCols expr)
     in case expr of
       EScan tag src (StatefulScan s0 step) ->
-        Stage False req s0 $ \st bf -> do
+        Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
           (st', m) <- runSingleBatchBoolScan tag src st step bf
-          Right (st', bf { bfDerived = HM.insert name (ColBool m) (bfDerived bf) }, True)
+          Right (st', bf { bfDerived = HM.insert name (ColBool m) (bfDerived bf) }, Continue)
       EScanSeg tag me src (StatefulScan s0 step) ->
-        Stage False req s0 $ \st bf -> do
+        Stage (StageMeta SequentialOnly req) s0 $ \st bf -> do
           bMask <- evalMask me bf
           (st', m) <- runSingleBatchSegBoolScan tag bMask src st step bf
-          Right (st', bf { bfDerived = HM.insert name (ColBool m) (bfDerived bf) }, True)
+          Right (st', bf { bfDerived = HM.insert name (ColBool m) (bfDerived bf) }, Continue)
       EScanRst tag kExpr src (StatefulScan s0 stepS) ->
         case changed of
           StatefulScan c0 stepC ->
-            Stage False req (c0, s0) $ \(!stC, !stS) bf -> do
+            Stage (StageMeta SequentialOnly req) (c0, s0) $ \(!stC, !stS) bf -> do
               kv <- evalText kExpr bf
               let (!stC', !bMask) = runBoolOnBoxed (bfActive bf) kv stC stepC
               (stS', m) <- runSingleBatchSegBoolScan tag bMask src stS stepS bf
-              Right ((stC', stS'), bf { bfDerived = HM.insert name (ColBool m) (bfDerived bf) }, True)
+              Right ((stC', stS'), bf { bfDerived = HM.insert name (ColBool m) (bfDerived bf) }, Continue)
       _ ->
-        Stage True req () $ \() bf -> do
+        Stage (StageMeta ParallelSafe req) () $ \() bf -> do
           m <- evalMask expr bf
-          Right ((), bf { bfDerived = HM.insert name (ColBool m) (bfDerived bf) }, True)
-
--- Legacy untyped column derivation & scan helpers
-withDouble :: T.Text -> Expr s Double -> Stage s s
-withDouble = bindExprStage
-
-withInt64 :: T.Text -> Expr s Int64 -> Stage s s
-withInt64 = bindExprStage
-
-withText :: T.Text -> Expr s T.Text -> Stage s s
-withText = bindExprStage
-
-withMask :: T.Text -> MaskExpr s -> Stage s s
-withMask = bindExprStage
-
-scanDouble :: T.Text -> Expr s Double -> StatefulScan Double Double -> Stage s s
-scanDouble name expr sc = bindExprStage name (EScan SITDouble expr sc)
-
-scanInt64 :: T.Text -> Expr s Int64 -> StatefulScan Int64 Int64 -> Stage s s
-scanInt64 name expr sc = bindExprStage name (EScan SITInt64 expr sc)
-
-scanSegmentedDouble :: T.Text -> Expr s T.Text -> Expr s Double -> StatefulScan (Bool, Double) Double -> Stage s s
-scanSegmentedDouble name keyExpr valExpr sc = bindExprStage name (EScanRst SITDouble keyExpr valExpr sc)
+          Right ((), bf { bfDerived = HM.insert name (ColBool m) (bfDerived bf) }, Continue)
 
 --------------------------------------------------------------------------------
--- 7. Optic Setters ('%~', '.~', 'over', 'set', 'omit', 'amend')
+-- 6. Optic Setters ('%~', '.~', 'over', 'set', 'omit', 'amend')
 --------------------------------------------------------------------------------
 
--- | Column types that support in-place optic modification ('%~' / '.~') while
--- preserving all untouched columns as zero-copy raw bytes under 'emitCsvAll'.
+-- | Column types that support in-place optic modification ('%~' \/ '.~') while
+-- preserving untouched columns as raw bytes under 'emitCsvAll'.
 class SettableCol a where
   overColName :: T.Text -> (a -> a) -> Stage s s
   setColName  :: T.Text -> a -> Stage s s
@@ -827,7 +747,7 @@ instance SettableCol T.Text where
   overColName = overText
   setColName  = setText
 
--- | Optic over-setter: @#price %~ (* 1.05)@ or @#temp_c %~ subtract 5.0@.
+-- | Optic over-setter: @#price %~ (* 1.05)@.
 infix 2 %~
 {-# INLINE (%~) #-}
 (%~) :: (KnownSymbol name, ResolveCol name s a, SettableCol a)
@@ -841,89 +761,75 @@ infix 2 .~
      => Label name -> a -> Stage s s
 lbl .~ v = setColName (labelText lbl) v
 
--- | Readable named alias for '(%~)': @over #price (* 1.05)@.
+-- | Named alias for '(%~)': @over #price (* 1.05)@.
 {-# INLINE over #-}
 over :: (KnownSymbol name, ResolveCol name s a, SettableCol a)
      => Label name -> (a -> a) -> Stage s s
 over = (%~)
 
--- | Readable named alias for '(.~)': @set #currency "EUR"@.
+-- | Named alias for '(.~)': @set #currency "EUR"@.
 {-# INLINE set #-}
 set :: (KnownSymbol name, ResolveCol name s a, SettableCol a)
     => Label name -> a -> Stage s s
 set = (.~)
 
 -- | Schema-shrinking column projection: removes @#col@ both at runtime and from
--- the compile-time schema ('DropSchema') so downstream references fail to compile!
+-- the compile-time schema ('DropSchema').
 {-# INLINE omit #-}
 omit :: KnownSymbol name => Label name -> Stage s (DropSchema name s)
 omit lbl =
   let !name = labelText lbl
-  in Stage True (Just []) () $ \() bf ->
+  in Stage mempty () $ \() bf ->
        Right ((), bf { bfDropped = HM.insert name () (bfDropped bf)
-                     , bfDerived = HM.delete name (bfDerived bf) }, True)
+                     , bfDerived = HM.delete name (bfDerived bf) }, Continue)
 
--- | Legacy untyped drop column helper.
-dropCol :: T.Text -> Stage s s
-dropCol name = Stage True (Just []) () $ \() bf ->
-  Right ((), bf { bfDropped = HM.insert name () (bfDropped bf)
-                , bfDerived = HM.delete name (bfDerived bf) }, True)
-
--- | Compose a list of schema-preserving optic edits in sequence:
---
--- @
--- amend
---   [ #impossible ↓ (#temp_c %~ subtract 5.0)
---   , #status .~ "surveyed"
---   ]
--- @
+-- | Compose a list of schema-preserving optic edits in sequence.
 {-# INLINE amend #-}
 amend :: [Stage s s] -> Stage s s
 amend = mconcat
 
 overDouble :: T.Text -> (Double -> Double) -> Stage s s
-overDouble name f = Stage True (Just [name]) () $ \() bf -> do
+overDouble name f = Stage (StageMeta ParallelSafe (NeedCols [name])) () $ \() bf -> do
   v <- readColDouble name bf
-  Right ((), bf { bfDerived = HM.insert name (ColDouble (VP.map f v)) (bfDerived bf) }, True)
+  Right ((), bf { bfDerived = HM.insert name (ColDouble (VP.map f v)) (bfDerived bf) }, Continue)
 
 overInt64 :: T.Text -> (Int64 -> Int64) -> Stage s s
-overInt64 name f = Stage True (Just [name]) () $ \() bf -> do
+overInt64 name f = Stage (StageMeta ParallelSafe (NeedCols [name])) () $ \() bf -> do
   v <- readColInt64 name bf
-  Right ((), bf { bfDerived = HM.insert name (ColInt64 (VP.map f v)) (bfDerived bf) }, True)
+  Right ((), bf { bfDerived = HM.insert name (ColInt64 (VP.map f v)) (bfDerived bf) }, Continue)
 
 overText :: T.Text -> (T.Text -> T.Text) -> Stage s s
-overText name f = Stage True (Just [name]) () $ \() bf -> do
+overText name f = Stage (StageMeta ParallelSafe (NeedCols [name])) () $ \() bf -> do
   v <- readColText name bf
-  Right ((), bf { bfDerived = HM.insert name (ColText (V.map f v)) (bfDerived bf) }, True)
+  Right ((), bf { bfDerived = HM.insert name (ColText (V.map f v)) (bfDerived bf) }, Continue)
 
 setDouble :: T.Text -> Double -> Stage s s
-setDouble name c = Stage True (Just []) () $ \() bf ->
-  Right ((), bf { bfDerived = HM.insert name (ColDouble (VP.replicate (bfLen bf) c)) (bfDerived bf) }, True)
+setDouble name c = Stage mempty () $ \() bf ->
+  Right ((), bf { bfDerived = HM.insert name (ColDouble (VP.replicate (bfLen bf) c)) (bfDerived bf) }, Continue)
 
 setInt64 :: T.Text -> Int64 -> Stage s s
-setInt64 name c = Stage True (Just []) () $ \() bf ->
-  Right ((), bf { bfDerived = HM.insert name (ColInt64 (VP.replicate (bfLen bf) c)) (bfDerived bf) }, True)
+setInt64 name c = Stage mempty () $ \() bf ->
+  Right ((), bf { bfDerived = HM.insert name (ColInt64 (VP.replicate (bfLen bf) c)) (bfDerived bf) }, Continue)
 
 setText :: T.Text -> T.Text -> Stage s s
-setText name c = Stage True (Just []) () $ \() bf ->
-  Right ((), bf { bfDerived = HM.insert name (ColText (V.replicate (bfLen bf) c)) (bfDerived bf) }, True)
+setText name c = Stage mempty () $ \() bf ->
+  Right ((), bf { bfDerived = HM.insert name (ColText (V.replicate (bfLen bf) c)) (bfDerived bf) }, Continue)
 
 --------------------------------------------------------------------------------
--- 8. Subobject Restriction ('Restrictable', '↓', 'on', 'split', 'branch')
+-- 7. Subobject Restriction ('Restrictable', '↓', 'on', 'split', 'branch')
 --------------------------------------------------------------------------------
 
--- | Restrict a consumer or schema-preserving setter to the subobject selected by
+-- | Restrict a consumer or schema-preserving setter to the rows selected by
 -- a 'MaskExpr':
 --
--- * On a 'Sink': @#iex ↓ (count &&& vwap #price #qty)@ (preserves 'GroupAgg'!)
--- * On a 'Stage s s': @#iex ↓ (#price %~ (* 1.05))@ — modifies ONLY rows where
---   @#iex@ holds, leaving all other active rows untouched!
--- * On a 'SinkM': @#iex ↓ writeCsvHandle h [...]@
+-- * On a 'Sink': @#iex ↓ (count &&& vwap #price #qty)@ (preserves 'GroupAgg').
+-- * On a 'Stage s s': @#iex ↓ (#price %~ (* 1.05))@ modifies only rows where
+--   @#iex@ holds, leaving all other active rows unchanged.
+-- * On a 'SinkM': @#iex ↓ writeCsvHandle h [...]@.
 class Restrictable s t | t -> s where
   on :: MaskExpr s -> t -> t
 
--- | Unicode subobject restriction operator. Binds tighter than '&&&' so
--- @#big ↓ stats &&& neg #big ↓ stats@ parses cleanly with zero outer parens!
+-- | Unicode subobject restriction operator. Binds tighter than '&&&'.
 infixr 4 ↓
 {-# INLINE (↓) #-}
 (↓) :: Restrictable s t => MaskExpr s -> t -> t
@@ -940,7 +846,7 @@ instance Restrictable s (Sink s r) where
              if maskNone m
                then Right acc
                else step acc (bf { bfActive = m }))
-      merge done (onGroupAgg me <$> mGA) (mergeCols (Just (exprCols me)) cols)
+      merge done (onGroupAgg me <$> mGA) (NeedCols (exprCols me) <> cols)
 
 instance Monad m => Restrictable s (SinkM m s r) where
   on me (SinkM a0 step done) =
@@ -956,22 +862,22 @@ instance Monad m => Restrictable s (SinkM m s r) where
       done
 
 instance Restrictable s (Stage s s) where
-  on me (Stage isStateless sc st0 step) =
-    Stage isStateless (mergeCols (Just (exprCols me)) sc) st0 $ \st bf ->
+  on me (Stage meta st0 step) =
+    Stage (StageMeta ParallelSafe (NeedCols (exprCols me)) <> meta) st0 $ \st bf ->
       let !allAct = bfActive bf
       in if maskNone allAct
-           then Right (st, bf, True)
+           then Right (st, bf, Continue)
            else do
              m <- evalMask me bf
              if maskNone m
-               then Right (st, bf, True)
+               then Right (st, bf, Continue)
                else do
                  let !bfSub = bf { bfActive = m }
-                 (st', bfSub', cont) <- step st bfSub
+                 (st', bfSub', flow) <- step st bfSub
                  let !elseMask = maskAndNot allAct m
                      !bfElse   = bf { bfActive = elseMask }
                  blended <- blendDerivedMap m bfElse (bfDerived bf) (bfDerived bfSub')
-                 Right (st', bf { bfDerived = blended }, cont)
+                 Right (st', bf { bfDerived = blended }, flow)
 
 blendDerivedMap
   :: Mask
@@ -1011,64 +917,52 @@ blendOneCol hitMask bfElse k cdNew = case cdNew of
     Right (ColBool (maskOr (maskAnd hitMask mNew) (maskAndNot mOrig hitMask)))
   other -> Right other
 
--- | Run the *same* 'Sink' on both sides of a boolean 'MaskExpr' in ONE pass!
--- Works both top-level and inside @by #col (split #big (count &&& mean #temp_c))@!
+-- | Run the same 'Sink' on both sides of a boolean 'MaskExpr' in one pass.
+-- Works both top-level and inside @by #col (split #big (count &&& mean #x))@.
 {-# INLINE split #-}
 split :: MaskExpr s -> Sink s r -> Sink s (r, r)
 split me s = (me ↓ s) &&& (neg me ↓ s)
 
 -- | Run two different 'Sink's on the true and false partitions of a 'MaskExpr'
--- in ONE streaming pass!
+-- in one streaming pass.
 {-# INLINE branch #-}
 branch :: MaskExpr s -> Sink s a -> Sink s b -> Sink s (a, b)
 branch me s1 s2 = (me ↓ s1) &&& (neg me ↓ s2)
 
--- | Legacy alias for 'branch'.
-{-# INLINE partitionBy #-}
-partitionBy :: MaskExpr s -> Sink s a -> Sink s b -> Sink s (a, b)
-partitionBy = branch
-
 --------------------------------------------------------------------------------
--- 9. Schema-Typed O(1) Hash Joins ('enrich' / '⋈', 'attach' / '⟕', 'Pick')
+-- 8. Schema-Typed O(1) Hash Joins ('enrich' / '⋈', 'attach' / '⟕', 'Pick')
 --------------------------------------------------------------------------------
 
--- | Schema-typed O(1) hash **inner join** (Prism): filters to matching rows and
--- adds every non-key column of @RefTable key right@ into the compile-time schema!
---
--- @
--- from \@BabelStream
---   ≫ #hex_id ⋈ catalog
---   ≫ by #shelf (count &&& mean #coherent)
--- @
+-- | Schema-typed O(1) hash inner join: filters to matching rows and adds
+-- every non-key column of @RefTable key right@ to the compile-time schema.
 enrich
   :: (KnownSymbol key, ResolveCol key s T.Text)
   => Label key -> RefTable key right -> Stage s (JoinSchema key s right)
 enrich lbl rt =
   let !kName  = labelText lbl
       !colMap = [(c, c) | c <- rtNames rt]
-  in Stage True (Just [kName]) () $ \() bf -> do
+  in Stage (StageMeta ParallelSafe (NeedCols [kName])) () $ \() bf -> do
        bf' <- applyInnerJoin rt kName colMap bf
-       Right ((), bf', True)
+       Right ((), bf', Continue)
 
--- | Relational inner join operator (Unicode bowtie). Binds tighter than '≫' so
--- @from \@Babel ≫ #hex_id ⋈ catalog ≫ ...@ needs zero parens!
+-- | Relational inner join operator (Unicode bowtie).
 infix 2 ⋈
 {-# INLINE (⋈) #-}
 (⋈) :: (KnownSymbol key, ResolveCol key s T.Text)
     => Label key -> RefTable key right -> Stage s (JoinSchema key s right)
 (⋈) = enrich
 
--- | Schema-typed O(1) hash **left join** (Lens): keeps all active rows and adds
--- every non-key column of @RefTable key right@ wrapped in 'Maybe'!
+-- | Schema-typed O(1) hash left join: retains all active rows and adds
+-- every non-key column of @RefTable key right@ wrapped in 'Maybe'.
 attach
   :: (KnownSymbol key, ResolveCol key s T.Text)
   => Label key -> RefTable key right -> Stage s (LeftJoinSchema key s right)
 attach lbl rt =
   let !kName  = labelText lbl
       !colMap = [(c, c) | c <- rtNames rt]
-  in Stage True (Just [kName]) () $ \() bf -> do
+  in Stage (StageMeta ParallelSafe (NeedCols [kName])) () $ \() bf -> do
        bf' <- applyLeftJoin rt kName colMap bf
-       Right ((), bf', True)
+       Right ((), bf', Continue)
 
 -- | Relational left outer join operator.
 infix 2 ⟕
@@ -1077,7 +971,7 @@ infix 2 ⟕
     => Label key -> RefTable key right -> Stage s (LeftJoinSchema key s right)
 (⟕) = attach
 
--- | Typed column picker for selective/aliased joins:
+-- | Typed column picker for selective\/aliased joins:
 -- @enrichWith #symbol insts (pick #sector <+> pickAs #beta #stock_beta)@.
 newtype Pick (right :: [Type]) (picked :: [Type]) = Pick [(T.Text, T.Text)]
   deriving (Show, Eq)
@@ -1102,9 +996,9 @@ enrichWith
   => Label key -> RefTable key right -> Pick right picked -> Stage s (AppendSchema picked s)
 enrichWith lbl rt (Pick colMap) =
   let !kName = labelText lbl
-  in Stage True (Just [kName]) () $ \() bf -> do
+  in Stage (StageMeta ParallelSafe (NeedCols [kName])) () $ \() bf -> do
        bf' <- applyInnerJoin rt kName colMap bf
-       Right ((), bf', True)
+       Right ((), bf', Continue)
 
 -- | Left join attaching only the columns specified in 'Pick' (wrapped in 'Maybe').
 attachWith
@@ -1112,96 +1006,34 @@ attachWith
   => Label key -> RefTable key right -> Pick right picked -> Stage s (AppendSchema (MaybeWrapSchema picked) s)
 attachWith lbl rt (Pick colMap) =
   let !kName = labelText lbl
-  in Stage True (Just [kName]) () $ \() bf -> do
+  in Stage (StageMeta ParallelSafe (NeedCols [kName])) () $ \() bf -> do
        bf' <- applyLeftJoin rt kName colMap bf
-       Right ((), bf', True)
-
--- Legacy untyped join helpers
-semiJoin :: Expr s T.Text -> RefTable key right -> Stage s s
-semiJoin keyExpr rt = Stage True (Just (exprCols keyExpr)) () $ \() bf ->
-  if maskNone (bfActive bf)
-    then Right ((), bf, True)
-    else case directColName keyExpr of
-      Just colName -> do
-        m <- probeSemiMask rt colName bf
-        Right ((), bf { bfActive = maskAnd (bfActive bf) m }, True)
-      Nothing -> do
-        tv <- evalText keyExpr bf
-        let !tmpBf = bf { bfDerived = HM.insert "__join_key__" (ColText tv) (bfDerived bf) }
-        m <- probeSemiMask rt "__join_key__" tmpBf
-        Right ((), bf { bfActive = maskAnd (bfActive bf) m }, True)
-
-antiJoin :: Expr s T.Text -> RefTable key right -> Stage s s
-antiJoin keyExpr rt = Stage True (Just (exprCols keyExpr)) () $ \() bf ->
-  if maskNone (bfActive bf)
-    then Right ((), bf, True)
-    else case directColName keyExpr of
-      Just colName -> do
-        m <- probeSemiMask rt colName bf
-        Right ((), bf { bfActive = maskAndNot (bfActive bf) m }, True)
-      Nothing -> do
-        tv <- evalText keyExpr bf
-        let !tmpBf = bf { bfDerived = HM.insert "__join_key__" (ColText tv) (bfDerived bf) }
-        m <- probeSemiMask rt "__join_key__" tmpBf
-        Right ((), bf { bfActive = maskAndNot (bfActive bf) m }, True)
-
-innerJoin :: Expr s T.Text -> RefTable key right -> [(T.Text, T.Text)] -> Stage s s
-innerJoin keyExpr rt colMap = Stage True (Just (exprCols keyExpr)) () $ \() bf ->
-  if maskNone (bfActive bf)
-    then Right ((), bf, True)
-    else case directColName keyExpr of
-      Just colName -> do
-        bf' <- applyInnerJoin rt colName colMap bf
-        Right ((), bf', True)
-      Nothing -> do
-        tv <- evalText keyExpr bf
-        let !tmpBf = bf { bfDerived = HM.insert "__join_key__" (ColText tv) (bfDerived bf) }
-        bf' <- applyInnerJoin rt "__join_key__" colMap tmpBf
-        Right ((), bf' { bfDerived = HM.delete "__join_key__" (bfDerived bf') }, True)
-
-leftJoin :: Expr s T.Text -> RefTable key right -> [(T.Text, T.Text)] -> Stage s s
-leftJoin keyExpr rt colMap = Stage True (Just (exprCols keyExpr)) () $ \() bf ->
-  if maskNone (bfActive bf)
-    then Right ((), bf, True)
-    else case directColName keyExpr of
-      Just colName -> do
-        bf' <- applyLeftJoin rt colName colMap bf
-        Right ((), bf', True)
-      Nothing -> do
-        tv <- evalText keyExpr bf
-        let !tmpBf = bf { bfDerived = HM.insert "__join_key__" (ColText tv) (bfDerived bf) }
-        bf' <- applyLeftJoin rt "__join_key__" colMap tmpBf
-        Right ((), bf' { bfDerived = HM.delete "__join_key__" (bfDerived bf') }, True)
+       Right ((), bf', Continue)
 
 --------------------------------------------------------------------------------
--- 10. Nested JSON Object Lens ('zoom')
+-- 9. Nested JSON Object Lens ('zoom')
 --------------------------------------------------------------------------------
 
--- | Focus a sub-query into a nested JSON object column (works on NDJSON
--- documents AND JSON-encoded CSV cells, and composes arbitrarily deep!):
---
--- @
--- from \@CorridorLog
---   ≫ zoom #footnote (keep (#depth .> 2) ≫ by #author count)
--- @
+-- | Focus a sub-query into a nested JSON object column (supported on NDJSON
+-- documents and JSON-encoded CSV cells; composes arbitrarily deep).
 zoom
   :: (KnownSymbol name, ResolveCol name s (Json nested))
   => Label name -> Query nested r -> Query s r
-zoom lbl (Query (Stage isStateless _ st0 stepStage) (Sink a0 stepSink mergeSink doneSink mGA _)) =
+zoom lbl (Query (Stage meta st0 stepStage) (Sink a0 stepSink mergeSink doneSink mGA _)) =
   let !seg = labelText lbl
-      !zStage = Stage isStateless Nothing st0 $ \st bf -> stepStage st (zoomBatchFrame seg bf)
-      !zSink  = Sink a0 stepSink mergeSink doneSink mGA Nothing
+      !zStage = Stage (StageMeta (smParallel meta) NeedAllCols) st0 $ \st bf -> stepStage st (zoomBatchFrame seg bf)
+      !zSink  = Sink a0 stepSink mergeSink doneSink mGA NeedAllCols
   in Query zStage zSink
 
 --------------------------------------------------------------------------------
--- 11. Unified Single-Pass Sinks (Flat Vectorized + Dense GroupAgg!)
+-- 10. Unified Single-Pass Sinks (Flat Vectorized + Dense GroupAgg)
 --------------------------------------------------------------------------------
 
--- | Active row count via hardware @POPCNT@ (flat AND grouped!).
+-- | Active row count via hardware @POPCNT@ (flat and grouped).
 count :: Sink s Int
 count = Sink 0
   (\acc bf -> Right (acc + maskCount (bfActive bf)))
-  (+) id (Just gCount) (Just [])
+  (+) id (Just gCount) mempty
 
 -- | Count rows matching a 'MaskExpr'.
 countWhere :: MaskExpr s -> Sink s Int
@@ -1212,7 +1044,7 @@ countWhere me = Sink 0
        else do
          m <- evalMask me bf
          Right (acc + maskCount m))
-  (+) id (Just (gCountWhere me)) (Just (exprCols me))
+  (+) id (Just (gCountWhere me)) (NeedCols (exprCols me))
 
 -- | Fraction of active rows matching a 'MaskExpr' (in @[0, 1]@).
 rate :: MaskExpr s -> Sink s Double
@@ -1220,7 +1052,7 @@ rate me =
   (\hit tot -> if tot == 0 then 0.0 else fromIntegral hit / fromIntegral tot)
     <$> countWhere me <*> count
 
--- | Sum of a @Double@ expression across active rows (flat AND grouped!).
+-- | Sum of a @Double@ expression across active rows (flat and grouped).
 sumOf :: Expr s Double -> Sink s Double
 sumOf expr = Sink 0.0
   (\acc bf ->
@@ -1229,13 +1061,13 @@ sumOf expr = Sink 0.0
        else do
          v <- evalDouble expr bf
          Right (acc + maskSumDouble (bfActive bf) v))
-  (+) id (Just (gSum expr)) (Just (exprCols expr))
+  (+) id (Just (gSum expr)) (NeedCols (exprCols expr))
 
 -- | Masked sum of a @Double@ expression where @me@ holds.
 sumWhere :: MaskExpr s -> Expr s Double -> Sink s Double
 sumWhere me expr = me ↓ sumOf expr
 
--- | Sum of an @Int64@ expression across active rows (flat AND grouped!).
+-- | Sum of an @Int64@ expression across active rows (flat and grouped).
 sumInt64Of :: Expr s Int64 -> Sink s Int64
 sumInt64Of expr = Sink 0
   (\acc bf ->
@@ -1244,23 +1076,30 @@ sumInt64Of expr = Sink 0
        else do
          v <- evalInt64 expr bf
          Right (acc + maskSumInt64 (bfActive bf) v))
-  (+) id (Just (gSumInt64 expr)) (Just (exprCols expr))
+  (+) id (Just (gSumInt64 expr)) (NeedCols (exprCols expr))
 
--- | Arithmetic mean of a @Double@ expression (flat AND grouped!).
+-- | Arithmetic mean of a @Double@ expression (flat and grouped).
 mean :: Expr s Double -> Sink s (Maybe Double)
 mean expr =
   (\s n -> if n == 0 then Nothing else Just (s / fromIntegral n))
     <$> sumOf expr <*> count
 
--- | Legacy alias for 'mean'.
-meanOf :: Expr s Double -> Sink s (Maybe Double)
-meanOf = mean
-
 -- | Masked mean where @me@ holds.
 meanWhere :: MaskExpr s -> Expr s Double -> Sink s (Maybe Double)
 meanWhere me expr = me ↓ mean expr
 
--- | Parallel Chan-Welford sample variance (exact merge across batches/cores!).
+{-# INLINE mergeWelford #-}
+mergeWelford :: (Int, Double, Double) -> (Int, Double, Double) -> (Int, Double, Double)
+mergeWelford (0, _, _) b = b
+mergeWelford a (0, _, _) = a
+mergeWelford (!nA, !muA, !m2A) (!nB, !muB, !m2B) =
+  let !n   = nA + nB
+      !del = muB - muA
+      !mu  = muA + del * (fromIntegral nB / fromIntegral n)
+      !m2  = m2A + m2B + del * del * (fromIntegral nA * fromIntegral nB / fromIntegral n)
+  in (n, mu, m2)
+
+-- | Parallel Chan-Welford sample variance (flat and dense 'GroupAgg').
 variance :: Expr s Double -> Sink s (Maybe Double)
 variance expr = Sink (0 :: Int, 0.0 :: Double, 0.0 :: Double)
   (\acc bf ->
@@ -1271,28 +1110,13 @@ variance expr = Sink (0 :: Int, 0.0 :: Double, 0.0 :: Double)
          Right (mergeWelford acc (maskWelfordDouble (bfActive bf) v)))
   mergeWelford
   (\(n, _, m2) -> if n < 2 then Nothing else Just (m2 / fromIntegral (n - 1)))
-  Nothing (Just (exprCols expr))
-  where
-    mergeWelford (0, _, _) b = b
-    mergeWelford a (0, _, _) = a
-    mergeWelford (!nA, !muA, !m2A) (!nB, !muB, !m2B) =
-      let !n   = nA + nB
-          !del = muB - muA
-          !mu  = muA + del * (fromIntegral nB / fromIntegral n)
-          !m2  = m2A + m2B + del * del * (fromIntegral nA * fromIntegral nB / fromIntegral n)
-      in (n, mu, m2)
+  (Just (gVariance expr)) (NeedCols (exprCols expr))
 
-varianceOf :: Expr s Double -> Sink s (Maybe Double)
-varianceOf = variance
-
--- | Sample standard deviation (square root of 'variance').
+-- | Sample standard deviation (square root of 'variance'; inherits dense 'GroupAgg').
 stdDev :: Expr s Double -> Sink s (Maybe Double)
 stdDev expr = fmap sqrt <$> variance expr
 
-stdDevOf :: Expr s Double -> Sink s (Maybe Double)
-stdDevOf = stdDev
-
--- | Minimum of a @Double@ expression (flat AND grouped!).
+-- | Minimum of a @Double@ expression (flat and grouped).
 minOf :: Expr s Double -> Sink s (Maybe Double)
 minOf expr = Sink Nothing
   (\acc bf ->
@@ -1301,13 +1125,13 @@ minOf expr = Sink Nothing
        else do
          v <- evalDouble expr bf
          Right (mergeMin acc (maskMinDouble (bfActive bf) v)))
-  mergeMin id (Just (gMin expr)) (Just (exprCols expr))
+  mergeMin id (Just (gMin expr)) (NeedCols (exprCols expr))
   where
     mergeMin Nothing  b        = b
     mergeMin a        Nothing  = a
     mergeMin (Just a) (Just b) = Just (min a b)
 
--- | Maximum of a @Double@ expression (flat AND grouped!).
+-- | Maximum of a @Double@ expression (flat and grouped).
 maxOf :: Expr s Double -> Sink s (Maybe Double)
 maxOf expr = Sink Nothing
   (\acc bf ->
@@ -1316,14 +1140,14 @@ maxOf expr = Sink Nothing
        else do
          v <- evalDouble expr bf
          Right (mergeMax acc (maskMaxDouble (bfActive bf) v)))
-  mergeMax id (Just (gMax expr)) (Just (exprCols expr))
+  mergeMax id (Just (gMax expr)) (NeedCols (exprCols expr))
   where
     mergeMax Nothing  b        = b
     mergeMax a        Nothing  = a
     mergeMax (Just a) (Just b) = Just (max a b)
 
--- | Volume-Weighted Average Price via masked inner product ('maskDotDoubleInt64'):
--- @(+/ px * qty) / (+/ qty)@ in ONE pass — works identically top-level AND inside @by@!
+-- | Volume-weighted average price via masked inner product ('maskDotDoubleInt64'),
+-- flat and grouped.
 vwap :: Expr s Double -> Expr s Int64 -> Sink s (Maybe Double)
 vwap pxExpr qtyExpr = Sink (0.0 :: Double, 0 :: Int64)
   (\(!num, !den) bf ->
@@ -1337,17 +1161,34 @@ vwap pxExpr qtyExpr = Sink (0.0 :: Double, 0 :: Int64)
   (\(!n1, !d1) (!n2, !d2) -> (n1 + n2, d1 + d2))
   (\(num, den) -> if den == 0 then Nothing else Just (num / fromIntegral den))
   (Just (gVwap pxExpr qtyExpr))
-  (Just (exprCols pxExpr ++ exprCols qtyExpr))
-
--- | Legacy alias for 'vwap'.
-vwapOf :: Expr s Double -> Expr s Int64 -> Sink s (Maybe Double)
-vwapOf = vwap
+  (NeedCols (exprCols pxExpr ++ exprCols qtyExpr))
 
 -- | Masked VWAP over rows matching @me@.
 vwapWhere :: MaskExpr s -> Expr s Double -> Expr s Int64 -> Sink s (Maybe Double)
 vwapWhere me pxExpr qtyExpr = me ↓ vwap pxExpr qtyExpr
 
--- | Top-@k@ largest @Double@ values across active rows.
+insertTopK :: Int -> Double -> [Double] -> [Double]
+insertTopK !k !x xs
+  | k <= 0    = []
+  | otherwise = go k xs
+  where
+    go 0 _      = []
+    go _ []     = [x]
+    go !r (y:ys)
+      | x >= y    = x : take (r - 1) (y : ys)
+      | otherwise = y : go (r - 1) ys
+
+mergeTopK :: Int -> [Double] -> [Double] -> [Double]
+mergeTopK !k = go k
+  where
+    go 0 _      _      = []
+    go !r []    ys     = take r ys
+    go !r xs    []     = take r xs
+    go !r (x:xs) (y:ys)
+      | x >= y    = x : go (r - 1) xs (y:ys)
+      | otherwise = y : go (r - 1) (x:xs) ys
+
+-- | Top-@k@ largest @Double@ values across active rows (flat and dense 'GroupAgg').
 topK :: Int -> Expr s Double -> Sink s [Double]
 topK k expr = Sink []
   (\acc bf ->
@@ -1357,12 +1198,10 @@ topK k expr = Sink []
          v <- evalDouble expr bf
          let !comp = VP.toList (maskCompressPrim (bfActive bf) v)
          Right (take k (sortBy (\a b -> compare (Down a) (Down b)) (acc ++ comp))))
-  (\a b -> take k (sortBy (\x y -> compare (Down x) (Down y)) (a ++ b)))
-  id Nothing (Just (exprCols expr))
+  (mergeTopK k)
+  id (Just (gTopK k expr)) (NeedCols (exprCols expr))
 
-topKOf :: Int -> Expr s Double -> Sink s [Double]
-topKOf = topK
-
+-- | First active @Double@ value in row order (flat and dense 'GroupAgg').
 firstDouble :: Expr s Double -> Sink s (Maybe Double)
 firstDouble expr = Sink Nothing
   (\acc bf -> case acc of
@@ -1376,8 +1215,9 @@ firstDouble expr = Sink Nothing
            let !c = maskCompressPrim m1 v
            Right (if VP.null c then Nothing else Just (VP.unsafeIndex c 0)))
   (\a b -> case a of Just _ -> a; Nothing -> b)
-  id Nothing (Just (exprCols expr))
+  id (Just (gFirstDouble expr)) (NeedCols (exprCols expr))
 
+-- | First active @Int64@ value in row order (flat and dense 'GroupAgg').
 firstInt64 :: Expr s Int64 -> Sink s (Maybe Int64)
 firstInt64 expr = Sink Nothing
   (\acc bf -> case acc of
@@ -1391,8 +1231,9 @@ firstInt64 expr = Sink Nothing
            let !c = maskCompressPrim m1 v
            Right (if VP.null c then Nothing else Just (VP.unsafeIndex c 0)))
   (\a b -> case a of Just _ -> a; Nothing -> b)
-  id Nothing (Just (exprCols expr))
+  id (Just (gFirstInt64 expr)) (NeedCols (exprCols expr))
 
+-- | First active @Text@ value in row order (flat and dense 'GroupAgg').
 firstText :: Expr s T.Text -> Sink s (Maybe T.Text)
 firstText expr = Sink Nothing
   (\acc bf -> case acc of
@@ -1406,9 +1247,9 @@ firstText expr = Sink Nothing
            let !c = maskCompressBoxed m1 v
            Right (if V.null c then Nothing else Just (V.unsafeIndex c 0)))
   (\a b -> case a of Just _ -> a; Nothing -> b)
-  id Nothing (Just (exprCols expr))
+  id (Just (gFirstText expr)) (NeedCols (exprCols expr))
 
--- | Collect active values into an unboxed 'VP.Vector Double' (APL compress across batches!).
+-- | Collect active values into an unboxed 'VP.Vector Double' (flat and dense 'GroupAgg').
 vectorDouble :: Expr s Double -> Sink s (VP.Vector Double)
 vectorDouble expr = Sink []
   (\acc bf ->
@@ -1419,8 +1260,9 @@ vectorDouble expr = Sink []
          Right (maskCompressPrim (bfActive bf) v : acc))
   (\a b -> b ++ a)
   (VP.concat . reverse)
-  Nothing (Just (exprCols expr))
+  (Just (gVectorDouble expr)) (NeedCols (exprCols expr))
 
+-- | Collect active values into an unboxed 'VP.Vector Int64' (flat and dense 'GroupAgg').
 vectorInt64 :: Expr s Int64 -> Sink s (VP.Vector Int64)
 vectorInt64 expr = Sink []
   (\acc bf ->
@@ -1431,8 +1273,9 @@ vectorInt64 expr = Sink []
          Right (maskCompressPrim (bfActive bf) v : acc))
   (\a b -> b ++ a)
   (VP.concat . reverse)
-  Nothing (Just (exprCols expr))
+  (Just (gVectorInt64 expr)) (NeedCols (exprCols expr))
 
+-- | Collect active values into a 'V.Vector T.Text' (flat and dense 'GroupAgg').
 vectorText :: Expr s T.Text -> Sink s (V.Vector T.Text)
 vectorText expr = Sink []
   (\acc bf ->
@@ -1443,34 +1286,27 @@ vectorText expr = Sink []
          Right (maskCompressBoxed (bfActive bf) v : acc))
   (\a b -> b ++ a)
   (V.concat . reverse)
-  Nothing (Just (exprCols expr))
+  (Just (gVectorText expr)) (NeedCols (exprCols expr))
 
--- | APL @m / e@ across the stream: compress values matching @me@ into an unboxed vector.
+-- | Compress active @Double@ values where @me@ holds into an unboxed vector.
 compressDouble :: MaskExpr s -> Expr s Double -> Sink s (VP.Vector Double)
 compressDouble me expr = me ↓ vectorDouble expr
 
 --------------------------------------------------------------------------------
--- 12. Fast Raw-Byte Hash GROUP BY ('by', 'byHash', 'countBy')
+-- 11. Raw-Byte Hash GROUP BY ('by', 'byHash', 'countBy')
 --------------------------------------------------------------------------------
 
 -- | Single-pass vectorized raw-byte hash @GROUP BY@ into an ordered 'M.Map'.
--- Accepts **any** 'Sink' @s r@ directly:
---
--- @
--- by #symbol (count &&& vwap #price #qty)
--- by #hallway (split #impossible (count &&& mean #temp_c))
--- @
---
--- Automatically uses the zero-allocation dense-array 'GroupAgg' kernel whenever
--- available (every built-in aggregation, '&&&', '↓', 'split', 'Functor', 'Applicative'),
--- and falls back seamlessly to per-group bitmask slicing for nested @by@ or custom sinks!
+-- Accepts any 'Sink' @s r@ directly and automatically selects its dense
+-- 'GroupAgg' kernel whenever available, falling back to per-group bitmask
+-- slicing for nested @by@ or custom sinks.
 by :: Expr s T.Text -> Sink s r -> Sink s (M.Map T.Text r)
 by keyExpr sink = M.fromList . HM.toList <$> byHash keyExpr sink
 
 -- | Single-pass vectorized raw-byte hash @GROUP BY@ into a 'HM.HashMap'.
 byHash :: Expr s T.Text -> Sink s r -> Sink s (HM.HashMap T.Text r)
 byHash keyExpr (Sink a0 stepS mergeS doneS mGA skCols) =
-  let !allCols = mergeCols (Just (exprCols keyExpr)) skCols
+  let !allCols = NeedCols (exprCols keyExpr) <> skCols
       finalizeMap fn = HM.foldlWithKey' (\m k v -> HM.insert (TE.decodeUtf8 (SBS.fromShort k)) (fn v) m) HM.empty
   in case mGA of
     Just (GroupAgg _ batchReduce mergeG doneG) ->
@@ -1496,7 +1332,6 @@ byHash keyExpr (Sink a0 stepS mergeS doneS mGA skCols) =
                             in mergeInto (HM.insertWith (flip mergeG) k g m) (i + 1)
                   Right (mergeInto accMap 0)
     Nothing ->
-      -- General fallback (supports nested `by #a (by #b count)`, `variance`, `topK`, etc.)
       Sink HM.empty stepFallback (HM.unionWith mergeS) (finalizeMap doneS) Nothing allCols
       where
         stepFallback !accMap bf
@@ -1574,11 +1409,7 @@ computeBatchGroupsShort keyExpr bf = case (keyExpr, bfSource bf) of
 countBy :: Expr s T.Text -> Sink s (M.Map T.Text Int)
 countBy keyExpr = by keyExpr count
 
--- Built-in vectorized GroupAgg primitives (also exported for legacy compatibility)
-
-{-# INLINE gPair #-}
-gPair :: GroupAgg s a -> GroupAgg s b -> GroupAgg s (a, b)
-gPair a b = (,) <$> a <*> b
+-- Built-in vectorized GroupAgg kernels
 
 gCount :: GroupAgg s Int
 gCount = GroupAgg 0
@@ -1626,11 +1457,6 @@ gCountWhere me = GroupAgg 0
                  in goB w0
        goW 0)
   (+) id
-
-gRate :: MaskExpr s -> GroupAgg s Double
-gRate me =
-  (\hit tot -> if tot == 0 then 0.0 else fromIntegral hit / fromIntegral tot)
-    <$> gCountWhere me <*> gCount
 
 gSum :: Expr s Double -> GroupAgg s Double
 gSum expr = GroupAgg 0.0
@@ -1684,10 +1510,44 @@ gSumInt64 expr = GroupAgg (0 :: Int64)
        goW 0)
   (+) id
 
-gMean :: Expr s Double -> GroupAgg s (Maybe Double)
-gMean expr =
-  (\s n -> if n == 0 then Nothing else Just (s / fromIntegral n))
-    <$> gSum expr <*> gCount
+gVariance :: Expr s Double -> GroupAgg s (Maybe Double)
+gVariance expr = GroupAgg (0 :: Int, 0.0 :: Double, 0.0 :: Double)
+  (\bf k gids -> do
+     vals <- evalDouble expr bf
+     Right $ runST $ do
+       mN  <- VPM.replicate k (0 :: Int)
+       mMu <- VPM.replicate k (0.0 :: Double)
+       mM2 <- VPM.replicate k (0.0 :: Double)
+       let !(Mask _ ws) = bfActive bf
+           !nw = VP.length ws
+           goW !wIdx
+             | wIdx >= nw = V.generateM k (\i -> (,,) <$> VPM.unsafeRead mN i <*> VPM.unsafeRead mMu i <*> VPM.unsafeRead mM2 i)
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex ws wIdx
+                     goB !w
+                       | w == 0    = goW (wIdx + 1)
+                       | otherwise = do
+                           let !bit = countTrailingZeros w
+                               !idx = base + bit
+                               !gid = VP.unsafeIndex gids idx
+                               !x   = VP.unsafeIndex vals idx
+                           !n0  <- VPM.unsafeRead mN gid
+                           !mu0 <- VPM.unsafeRead mMu gid
+                           !m20 <- VPM.unsafeRead mM2 gid
+                           let !n1  = n0 + 1
+                               !d1  = x - mu0
+                               !mu1 = mu0 + d1 / fromIntegral n1
+                               !d2  = x - mu1
+                               !m21 = m20 + d1 * d2
+                           VPM.unsafeWrite mN  gid n1
+                           VPM.unsafeWrite mMu gid mu1
+                           VPM.unsafeWrite mM2 gid m21
+                           goB (w .&. (w - 1))
+                 in goB w0
+       goW 0)
+  mergeWelford
+  (\(n, _, m2) -> if n < 2 then Nothing else Just (m2 / fromIntegral (n - 1)))
 
 gVwap :: Expr s Double -> Expr s Int64 -> GroupAgg s (Maybe Double)
 gVwap pxExpr qtyExpr = GroupAgg (0.0 :: Double, 0 :: Int64)
@@ -1778,8 +1638,233 @@ gMax expr = GroupAgg Nothing
   (\a b -> case (a, b) of (Nothing, y) -> y; (x, Nothing) -> x; (Just x, Just y) -> Just (max x y))
   id
 
+gTopK :: Int -> Expr s Double -> GroupAgg s [Double]
+gTopK topN expr = GroupAgg []
+  (\bf numG gids ->
+     if topN <= 0
+       then Right (V.replicate numG [])
+       else do
+         vals <- evalDouble expr bf
+         Right $ runST $ do
+           mv <- VM.replicate numG ([] :: [Double])
+           let !(Mask _ ws) = bfActive bf
+               !nw = VP.length ws
+               goW !wIdx
+                 | wIdx >= nw = V.unsafeFreeze mv
+                 | otherwise  =
+                     let !base = wIdx `shiftL` 6
+                         !w0   = VP.unsafeIndex ws wIdx
+                         goB !w
+                           | w == 0    = goW (wIdx + 1)
+                           | otherwise = do
+                               let !bit = countTrailingZeros w
+                                   !idx = base + bit
+                                   !gid = VP.unsafeIndex gids idx
+                                   !x   = VP.unsafeIndex vals idx
+                               cur <- VM.unsafeRead mv gid
+                               VM.unsafeWrite mv gid (insertTopK topN x cur)
+                               goB (w .&. (w - 1))
+                     in goB w0
+           goW 0)
+  (mergeTopK topN)
+  id
+
+gFirstDouble :: Expr s Double -> GroupAgg s (Maybe Double)
+gFirstDouble expr = GroupAgg Nothing
+  (\bf numG gids -> do
+     vals <- evalDouble expr bf
+     Right $ runST $ do
+       mv <- VM.replicate numG (Nothing :: Maybe Double)
+       let !(Mask _ ws) = bfActive bf
+           !nw = VP.length ws
+           goW !wIdx
+             | wIdx >= nw = V.unsafeFreeze mv
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex ws wIdx
+                     goB !w
+                       | w == 0    = goW (wIdx + 1)
+                       | otherwise = do
+                           let !bit = countTrailingZeros w
+                               !idx = base + bit
+                               !gid = VP.unsafeIndex gids idx
+                           cur <- VM.unsafeRead mv gid
+                           case cur of
+                             Just _  -> goB (w .&. (w - 1))
+                             Nothing -> do
+                               VM.unsafeWrite mv gid (Just (VP.unsafeIndex vals idx))
+                               goB (w .&. (w - 1))
+                 in goB w0
+       goW 0)
+  (\a b -> case a of Just _ -> a; Nothing -> b)
+  id
+
+gFirstInt64 :: Expr s Int64 -> GroupAgg s (Maybe Int64)
+gFirstInt64 expr = GroupAgg Nothing
+  (\bf numG gids -> do
+     vals <- evalInt64 expr bf
+     Right $ runST $ do
+       mv <- VM.replicate numG (Nothing :: Maybe Int64)
+       let !(Mask _ ws) = bfActive bf
+           !nw = VP.length ws
+           goW !wIdx
+             | wIdx >= nw = V.unsafeFreeze mv
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex ws wIdx
+                     goB !w
+                       | w == 0    = goW (wIdx + 1)
+                       | otherwise = do
+                           let !bit = countTrailingZeros w
+                               !idx = base + bit
+                               !gid = VP.unsafeIndex gids idx
+                           cur <- VM.unsafeRead mv gid
+                           case cur of
+                             Just _  -> goB (w .&. (w - 1))
+                             Nothing -> do
+                               VM.unsafeWrite mv gid (Just (VP.unsafeIndex vals idx))
+                               goB (w .&. (w - 1))
+                 in goB w0
+       goW 0)
+  (\a b -> case a of Just _ -> a; Nothing -> b)
+  id
+
+gFirstText :: Expr s T.Text -> GroupAgg s (Maybe T.Text)
+gFirstText expr = GroupAgg Nothing
+  (\bf numG gids -> do
+     vals <- evalText expr bf
+     Right $ runST $ do
+       mv <- VM.replicate numG (Nothing :: Maybe T.Text)
+       let !(Mask _ ws) = bfActive bf
+           !nw = VP.length ws
+           goW !wIdx
+             | wIdx >= nw = V.unsafeFreeze mv
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex ws wIdx
+                     goB !w
+                       | w == 0    = goW (wIdx + 1)
+                       | otherwise = do
+                           let !bit = countTrailingZeros w
+                               !idx = base + bit
+                               !gid = VP.unsafeIndex gids idx
+                           cur <- VM.unsafeRead mv gid
+                           case cur of
+                             Just _  -> goB (w .&. (w - 1))
+                             Nothing -> do
+                               VM.unsafeWrite mv gid (Just (V.unsafeIndex vals idx))
+                               goB (w .&. (w - 1))
+                 in goB w0
+       goW 0)
+  (\a b -> case a of Just _ -> a; Nothing -> b)
+  id
+
+gVectorPrim :: VP.Prim a => (BatchFrame -> Either QueryError (VP.Vector a)) -> GroupAgg s (VP.Vector a)
+gVectorPrim evalFn = GroupAgg []
+  (\bf numG gids -> do
+     vals <- evalFn bf
+     Right $ runST $ do
+       mCnt <- VPM.replicate numG (0 :: Int)
+       let !(Mask _ ws) = bfActive bf
+           !nw = VP.length ws
+           countW !wIdx
+             | wIdx >= nw = pure ()
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex ws wIdx
+                     countB !w
+                       | w == 0    = countW (wIdx + 1)
+                       | otherwise = do
+                           let !bit = countTrailingZeros w
+                               !gid = VP.unsafeIndex gids (base + bit)
+                           !c <- VPM.unsafeRead mCnt gid
+                           VPM.unsafeWrite mCnt gid (c + 1)
+                           countB (w .&. (w - 1))
+                 in countB w0
+       countW 0
+       mBufs <- V.generateM numG (\g -> VPM.unsafeNew =<< VPM.unsafeRead mCnt g)
+       mPos  <- VPM.replicate numG (0 :: Int)
+       let fillW !wIdx
+             | wIdx >= nw = V.generateM numG $ \g -> do
+                 !c <- VPM.unsafeRead mCnt g
+                 if c == 0
+                   then pure []
+                   else (: []) <$> VP.unsafeFreeze (V.unsafeIndex mBufs g)
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex ws wIdx
+                     fillB !w
+                       | w == 0    = fillW (wIdx + 1)
+                       | otherwise = do
+                           let !bit = countTrailingZeros w
+                               !idx = base + bit
+                               !gid = VP.unsafeIndex gids idx
+                           !p <- VPM.unsafeRead mPos gid
+                           VPM.unsafeWrite (V.unsafeIndex mBufs gid) p (VP.unsafeIndex vals idx)
+                           VPM.unsafeWrite mPos gid (p + 1)
+                           fillB (w .&. (w - 1))
+                 in fillB w0
+       fillW 0)
+  (\a b -> b ++ a)
+  (VP.concat . reverse)
+
+gVectorDouble :: Expr s Double -> GroupAgg s (VP.Vector Double)
+gVectorDouble expr = gVectorPrim (evalDouble expr)
+
+gVectorInt64 :: Expr s Int64 -> GroupAgg s (VP.Vector Int64)
+gVectorInt64 expr = gVectorPrim (evalInt64 expr)
+
+gVectorText :: Expr s T.Text -> GroupAgg s (V.Vector T.Text)
+gVectorText expr = GroupAgg []
+  (\bf numG gids -> do
+     vals <- evalText expr bf
+     Right $ runST $ do
+       mCnt <- VPM.replicate numG (0 :: Int)
+       let !(Mask _ ws) = bfActive bf
+           !nw = VP.length ws
+           countW !wIdx
+             | wIdx >= nw = pure ()
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex ws wIdx
+                     countB !w
+                       | w == 0    = countW (wIdx + 1)
+                       | otherwise = do
+                           let !bit = countTrailingZeros w
+                               !gid = VP.unsafeIndex gids (base + bit)
+                           !c <- VPM.unsafeRead mCnt gid
+                           VPM.unsafeWrite mCnt gid (c + 1)
+                           countB (w .&. (w - 1))
+                 in countB w0
+       countW 0
+       mBufs <- V.generateM numG (\g -> VM.unsafeNew =<< VPM.unsafeRead mCnt g)
+       mPos  <- VPM.replicate numG (0 :: Int)
+       let fillW !wIdx
+             | wIdx >= nw = V.generateM numG $ \g -> do
+                 !c <- VPM.unsafeRead mCnt g
+                 if c == 0
+                   then pure []
+                   else (: []) <$> V.unsafeFreeze (V.unsafeIndex mBufs g)
+             | otherwise  =
+                 let !base = wIdx `shiftL` 6
+                     !w0   = VP.unsafeIndex ws wIdx
+                     fillB !w
+                       | w == 0    = fillW (wIdx + 1)
+                       | otherwise = do
+                           let !bit = countTrailingZeros w
+                               !idx = base + bit
+                               !gid = VP.unsafeIndex gids idx
+                           !p <- VPM.unsafeRead mPos gid
+                           VM.unsafeWrite (V.unsafeIndex mBufs gid) p (V.unsafeIndex vals idx)
+                           VPM.unsafeWrite mPos gid (p + 1)
+                           fillB (w .&. (w - 1))
+                 in fillB w0
+       fillW 0)
+  (\a b -> b ++ a)
+  (V.concat . reverse)
+
 --------------------------------------------------------------------------------
--- 13. Streaming CSV & NDJSON Emitters (bare #labels, `as`, `.=`, Handle IO)
+-- 12. Streaming CSV & NDJSON Emitters (bare #labels, `as`, `.=`, Handle IO)
 --------------------------------------------------------------------------------
 
 -- | An output column binding for 'toCsv', 'toNdjson', 'writeCsvHandle', and
@@ -1850,7 +1935,7 @@ outColCols (OutOptDouble _ e) = exprCols e
 outColCols (OutOptInt64  _ e) = exprCols e
 outColCols (OutOptText   _ e) = exprCols e
 
--- | Emit active rows as RFC 4180 CSV using @talos-csv@'s SIMD + Ryu encoder.
+-- | Emit active rows as RFC 4180 CSV using @talos-csv@'s encoder.
 toCsv :: [OutCol s] -> Sink s BS.ByteString
 toCsv cols =
   let !hdrRow = foldMap (CEnc.fieldE . outColName) cols
@@ -1864,12 +1949,9 @@ toCsv cols =
               Right (acc <> chunk))
        (<>)
        (\body -> LBS.toStrict (BB.toLazyByteString (hdrB <> body)))
-       Nothing (Just (concatMap outColCols cols))
+       Nothing (NeedCols (concatMap outColCols cols))
 
-emitCsv :: [OutCol s] -> Sink s BS.ByteString
-emitCsv = toCsv
-
--- | Stream active rows as RFC 4180 CSV directly to a 'Handle' in constant memory!
+-- | Stream active rows as RFC 4180 CSV directly to a 'Handle' in bounded memory.
 -- Returns the total number of rows written.
 writeCsvHandle :: MonadIO m => Handle -> [OutCol s] -> SinkM m s Int
 writeCsvHandle h cols =
@@ -1891,9 +1973,9 @@ writeCsvHandle h cols =
           if hdrWritten then pure () else liftIO (BB.hPutBuilder h hdrB)
           pure nRows)
 
--- | Optic-setter CSV emitter: streams out EVERY non-dropped column, passing
--- untouched CSV columns straight through as raw bytes without parsing or
--- re-escaping, and encoding only columns modified by @%~@/@.~@/@:=@!
+-- | Optic-setter CSV emitter: streams every non-dropped column, passing
+-- untouched CSV columns through as raw bytes without parsing or re-escaping,
+-- and encoding only columns modified by '%~', '.~', or '≔'.
 emitCsvAll :: Sink s BS.ByteString
 emitCsvAll = Sink (Nothing :: Maybe BB.Builder, mempty :: BB.Builder)
   (\(mHdr, acc) bf ->
@@ -1923,12 +2005,9 @@ emitCsvAll = Sink (Nothing :: Maybe BB.Builder, mempty :: BB.Builder)
             in Right (hdr', goW 0 acc))
   (\(h1, b1) (h2, b2) -> (case h1 of Just _ -> h1; Nothing -> h2, b1 <> b2))
   (\(mHdr, body) -> LBS.toStrict (BB.toLazyByteString (maybe mempty id mHdr <> body)))
-  Nothing Nothing
+  Nothing NeedAllCols
 
-emitEditedCsv :: Sink s BS.ByteString
-emitEditedCsv = emitCsvAll
-
--- | Emit active rows as NDJSON (cross-format: stream CSV -> NDJSON or NDJSON -> NDJSON!).
+-- | Emit active rows as NDJSON (supports CSV-to-NDJSON and NDJSON-to-NDJSON).
 toNdjson :: [OutCol s] -> Sink s BS.ByteString
 toNdjson cols = Sink mempty
   (\acc bf ->
@@ -1939,12 +2018,9 @@ toNdjson cols = Sink mempty
          Right (acc <> chunk))
   (<>)
   (LBS.toStrict . BB.toLazyByteString)
-  Nothing (Just (concatMap outColCols cols))
+  Nothing (NeedCols (concatMap outColCols cols))
 
-emitNdjson :: [OutCol s] -> Sink s BS.ByteString
-emitNdjson = toNdjson
-
--- | Stream active rows as NDJSON directly to a 'Handle' in constant memory!
+-- | Stream active rows as NDJSON directly to a 'Handle' in bounded memory.
 -- Returns the total number of rows written.
 writeNdjsonHandle :: MonadIO m => Handle -> [OutCol s] -> SinkM m s Int
 writeNdjsonHandle h cols =
@@ -2080,23 +2156,23 @@ encodeJsonLine i cols =
 -- 14. Batch Execution Drivers (Pure & Monadic)
 --------------------------------------------------------------------------------
 
--- | Execute a pure 'Query' over a list of 4,096-row 'BatchFrame's, honoring
--- early short-circuiting from 'taking'.
+-- | Execute a pure 'Query' over a list of 'BatchFrame's, honoring early
+-- termination from 'taking'.
 runBatches :: Query s r -> [BatchFrame] -> Either QueryError r
-runBatches (Query (Stage _ _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ _)) batches =
+runBatches (Query (Stage _ st0 stepStage) (Sink acc0 stepSink _ doneSink _ _)) batches =
   go st0 acc0 batches
   where
     go !_ !acc [] = Right (doneSink acc)
     go !st !acc (bf:rest) = do
-      (st', bf', cont) <- stepStage st bf
+      (st', bf', flow) <- stepStage st bf
       !acc' <- if maskNone (bfActive bf')
                  then Right acc
                  else stepSink acc (attachBatchMemo bf')
-      if cont
-        then go st' acc' rest
-        else Right (doneSink acc')
+      case flow of
+        Continue -> go st' acc' rest
+        Stop     -> Right (doneSink acc')
 
--- | Execute a monadic 'QueryM' over a list of 4,096-row 'BatchFrame's.
+-- | Execute a monadic 'QueryM' over a list of 'BatchFrame's.
 runBatchesM :: Monad m => QueryM m s r -> [BatchFrame] -> m (Either QueryError r)
 runBatchesM (QueryM (StageM st0 stepStage) (SinkM acc0 stepSink doneSink)) batches =
   go st0 acc0 batches
@@ -2106,13 +2182,13 @@ runBatchesM (QueryM (StageM st0 stepStage) (SinkM acc0 stepSink doneSink)) batch
       rSt <- stepStage st bf
       case rSt of
         Left err -> pure (Left err)
-        Right (st', bf', cont) -> do
+        Right (st', bf', flow) -> do
           rAcc <- if maskNone (bfActive bf')
                     then pure (Right acc)
                     else stepSink acc bf'
           case rAcc of
             Left err   -> pure (Left err)
             Right acc' ->
-              if cont
-                then go st' acc' rest
-                else Right <$> doneSink acc'
+              case flow of
+                Continue -> go st' acc' rest
+                Stop     -> Right <$> doneSink acc'

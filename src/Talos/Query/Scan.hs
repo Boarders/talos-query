@@ -1,24 +1,21 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE ExistentialQuantification #-}
 
--- | Stateful streaming scans (Mealy machines) that compose diagrammatically
--- and preserve state seamlessly across 4,096-row vectorized batch boundaries.
+-- | Stateful streaming scans (Mealy machines) that compose via 'Category'
+-- and carry state across batch boundaries.
 --
--- Modeled on APL's scan (@\\@) and category-theoretic Mealy machines:
--- @st -> a -> (st, b)@.
---
--- == Example: Composed Corridor Temperature Trend (House of Leaves)
+-- Modeled on Mealy machines (@st -> a -> (st, b)@) and APL prefix scans.
 --
 -- @
--- -- Step-to-step temperature drop smoothed over a 3-reading window:
+-- -- Step-to-step temperature change smoothed over a 3-reading window:
 -- tempTrend :: StatefulScan Double Double
--- tempTrend = diff ⨟ rollingMean 3
+-- tempTrend = diff >>> rollingMean 3
 --
 -- -- Used inside a query:
--- from \@CorridorLog
---   ≫ #newHall   ≔ #hallway ⨟ changed
---   ≫ #dTemp     ≔ #temp_c  ⨟ diff ⨟ rollingMean 3
---   ≫ #cumDepth  ≔ #step_ft ⨟ segmented #newHall runSum
+-- from \@Log
+--   ≫ #newGroup ≔ #group ⨟ changed
+--   ≫ #dTemp    ≔ #temp  ⨟ diff ⨟ rollingMean 3
+--   ≫ #cumDepth ≔ #step  ⨟ segmented #newGroup runSum
 -- @
 module Talos.Query.Scan
   ( -- * Core Mealy-machine streaming scan
@@ -28,7 +25,7 @@ module Talos.Query.Scan
   , mapScan
   , lmapScan
   , runScanList
-    -- * Concise v2 scan names (plus legacy aliases)
+    -- * Built-in scans
   , runSum
   , runProd
   , runMax
@@ -43,22 +40,6 @@ module Talos.Query.Scan
   , ewma
   , changed
   , segmentedScan
-    -- * Legacy aliases
-  , runningSum
-  , runningProd
-  , runningMax
-  , runningMin
-  , runningCount
-  , runningMean
-  , lagScan
-  , diffScan
-  , pctChangeScan
-  , rollingSumScan
-  , rollingMeanScan
-  , ewmaScan
-  , segmentedSumScan
-  , segmentedCountScan
-  , changeMaskScan
   ) where
 
 import Control.Category (Category(..), (>>>))
@@ -71,7 +52,7 @@ import Prelude hiding (id, (.))
 data StatefulScan a b = forall st. StatefulScan !st !(st -> a -> (st, b))
 
 -- | A Mealy machine whose state can be reset to its initial value whenever a
--- boundary bitmask fires (powers APL @segmented #newHall runSum@!).
+-- boundary bitmask fires (used by 'Talos.Query.Expr.segmented').
 data ResettableScan a b = forall st. ResettableScan !st !(st -> a -> (st, b))
 
 instance Functor (StatefulScan a) where
@@ -238,43 +219,11 @@ ewma !alpha =
            let !cur' = alpha * x + oneMinus * cur
            in (Just cur', cur')
 
--- | Emits 'True' on the first row and whenever the value changes from the
--- previous row — producing an APL boundary bitmask (@#hallway ⨟ changed@)!
+-- | Emits 'True' on the first row and whenever the value differs from the
+-- previous row, producing a segment boundary mask.
 {-# INLINE changed #-}
 changed :: Eq a => StatefulScan a Bool
 changed = StatefulScan Nothing $ \mPrev !k ->
   case mPrev of
     Just prev | prev == k -> (Just k, False)
     _                     -> (Just k, True)
-
--- Backwards-compatible aliases
-runningSum :: Num a => StatefulScan a a; runningSum = runSum
-runningProd :: Num a => StatefulScan a a; runningProd = runProd
-runningMax :: Ord a => StatefulScan a a; runningMax = runMax
-runningMin :: Ord a => StatefulScan a a; runningMin = runMin
-runningCount :: StatefulScan a Int64; runningCount = runCount
-runningMean :: StatefulScan Double Double; runningMean = runMean
-lagScan :: a -> Int -> StatefulScan a a; lagScan = lag
-diffScan :: Num a => StatefulScan a a; diffScan = diff
-pctChangeScan :: StatefulScan Double Double; pctChangeScan = pctChange
-rollingSumScan :: Int -> StatefulScan Double Double; rollingSumScan = rollingSum
-rollingMeanScan :: Int -> StatefulScan Double Double; rollingMeanScan = rollingMean
-ewmaScan :: Double -> StatefulScan Double Double; ewmaScan = ewma
-changeMaskScan :: Eq k => StatefulScan k Bool; changeMaskScan = changed
-
-{-# INLINE segmentedSumScan #-}
-segmentedSumScan :: Eq k => StatefulScan (k, Double) Double
-segmentedSumScan = StatefulScan (Nothing, 0.0 :: Double) $ \(!mKey, !acc) (!k, !x) ->
-  let !base = case mKey of
-        Just prevK | prevK == k -> acc
-        _                       -> 0.0
-      !acc' = base + x
-  in ((Just k, acc'), acc')
-
-{-# INLINE segmentedCountScan #-}
-segmentedCountScan :: Eq k => StatefulScan k Int64
-segmentedCountScan = StatefulScan (Nothing, 0 :: Int64) $ \(!mKey, !acc) !k ->
-  let !acc' = case mKey of
-        Just prevK | prevK == k -> acc + 1
-        _                       -> 1
-  in ((Just k, acc'), acc')

@@ -125,7 +125,7 @@ infixr 3 ∧, .&
 infixr 2 ∨, .|, .^
 infixl 3 ∖, .\
 
--- | Subobject meet (AND — short-circuits raw-byte evaluation on 'MaskExpr'!).
+-- | Subobject meet (AND; short-circuits raw-byte evaluation on 'MaskExpr').
 {-# INLINE (∧) #-}
 (∧) :: Boolean a => a -> a -> a
 (∧) = bAnd

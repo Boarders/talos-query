@@ -12,23 +12,19 @@
 
 -- | Gradually typed table schemas for @talos-query@.
 --
--- Supports a smooth spectrum from completely untyped exploration ('AnySchema')
--- to partial schemas (some columns checked, extras allowed via 'Open') to
--- fully closed compile-time checked schemas — including nested JSON objects
--- ('Json') and compile-time schema evolution ('ExtendSchema', 'DropSchema',
--- 'JoinSchema', 'LeftJoinSchema').
---
--- == Example: The Navidson House Corridor Schema
+-- Supports a spectrum from untyped exploration ('AnySchema') to partial
+-- schemas (some columns checked, extras allowed via 'Open') to closed
+-- compile-time checked schemas, including nested JSON objects ('Json') and
+-- compile-time schema evolution ('ExtendSchema', 'DropSchema', 'JoinSchema',
+-- 'LeftJoinSchema').
 --
 -- @
--- type FootnoteSchema = '[ "author" ::: Text, "unreliable" ::: Bool, "depth" ::: Int64 ]
--- type CorridorLog =
---   '[ "hallway"     ::: Text
---    , "explorer"    ::: Text
---    , "interior_ft" ::: Double
---    , "exterior_ft" ::: Double
---    , "temp_c"      ::: Double
---    , "footnote"    ::: Json FootnoteSchema
+-- type MetaSchema = '[ "author" ::: Text, "verified" ::: Bool, "depth" ::: Int64 ]
+-- type RecordLog =
+--   '[ "group"  ::: Text
+--    , "metric" ::: Double
+--    , "count"  ::: Int64
+--    , "meta"   ::: Json MetaSchema
 --    ]
 -- @
 module Talos.Query.Schema
@@ -114,10 +110,10 @@ type family LookupCol (name :: Symbol) (s :: [Type]) :: Type where
 
 -- | Gradual type-level column resolution:
 --
--- * If @name@ is declared in @s@ as @ty@, enforces @ty ~ a@ (auto-inferring @a@!).
+-- * If @name@ is declared in @s@ as @ty@, enforces @ty ~ a@ (inferring @a@).
 -- * If @Open@ is present in @s@ (e.g. 'AnySchema' or a partial schema), permits
 --   any valid column type @a@.
--- * Otherwise raises a readable compile-time 'TypeError'.
+-- * Otherwise raises a compile-time 'TypeError'.
 type family ResolveCol (name :: Symbol) (s :: [Type]) (a :: Type) :: Constraint where
   ResolveCol name ((name ::: ty) ': _) a = (ty ~ a)
   ResolveCol name (Open ': _)          _ = ()
@@ -135,7 +131,7 @@ type family ExtendSchema (name :: Symbol) (ty :: Type) (s :: [Type]) :: [Type] w
   ExtendSchema name ty (other ': rest)        = other ': ExtendSchema name ty rest
   ExtendSchema name ty '[]                    = '[ name ::: ty ]
 
--- | Remove a column from a schema (referencing it downstream becomes a compile error!).
+-- | Remove a column from a schema so downstream references fail to compile.
 type family DropSchema (name :: Symbol) (s :: [Type]) :: [Type] where
   DropSchema name ((name ::: _) ': rest) = rest
   DropSchema name (other ': rest)        = other ': DropSchema name rest

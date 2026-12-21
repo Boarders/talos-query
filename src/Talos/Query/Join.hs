@@ -10,20 +10,17 @@
 {-# LANGUAGE UnboxedSums #-}
 {-# LANGUAGE UnboxedTuples #-}
 
--- | O(1)-per-row streaming hash-lookup joins ('RefTable') and first-class
--- hash-set bitmask membership ('KeySet', powering @#symbol ∈ sp500@).
---
--- == Example: The Library of Babel Catalog Enrichment
+-- | O(1)-per-row streaming hash-lookup joins ('RefTable') and hash-set
+-- bitmask membership ('KeySet', supporting @#symbol ∈ keySet@).
 --
 -- @
--- type Catalog = '[ "hex_id" ::: Text, "shelf" ::: Text, "coherent" ::: Double ]
+-- type Instrument = '[ "symbol" ::: Text, "sector" ::: Text, "beta" ::: Double ]
 --
--- catalog <- indexCsv \@Catalog #hex_id catalogCsv
+-- ref <- indexCsv \@Instrument #symbol instrumentsCsv
 --
--- -- Inner join (Prism): keep only cataloged hexagons and bring #shelf & #coherent into scope!
--- from \@BabelStream
---   ≫ (#hex_id ⋈ catalog)
---   ≫ by #shelf (count &&& mean #coherent)
+-- from \@Trade
+--   ≫ (#symbol ⋈ ref)
+--   ≫ by #sector (count &&& mean #beta)
 -- @
 module Talos.Query.Join
   ( -- * Hash-set membership ('KeySet' for @#col ∈ keySet@)
