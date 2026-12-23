@@ -426,7 +426,7 @@ assignTextGroupIds dict (Mask n activeWs) tv = do
   goW 0
 
 -- | Assign dense 0-based group IDs directly from a 32-bit dictionary-encoded
--- text column ('ColDictText'), hashing each distinct dictionary code at most
+-- text column (@ColDictText@), hashing each distinct dictionary code at most
 -- once per batch rather than once per row.
 --
 -- __Preconditions:__
@@ -524,7 +524,7 @@ assignDict32GroupIds colName dict (Mask n activeWs) codes colDict
           goW 0
 
 -- | Assign dense 0-based group IDs directly from an 8-bit dictionary-encoded
--- text column ('ColDictText8'), caching group IDs in a compact \(\le 256\)-slot
+-- text column (@ColDictText8@), caching group IDs in a compact \(\le 256\)-slot
 -- unboxed table.
 --
 -- __Preconditions:__

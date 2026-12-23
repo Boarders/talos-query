@@ -560,13 +560,24 @@ maskWhere m@(Mask _ ws) =
                | otherwise  =
                    let !base = wIdx `shiftL` 6
                        !w0   = VP.unsafeIndex ws wIdx
-                       goB !w !o
-                         | w == 0    = goW (wIdx + 1) o
-                         | otherwise = do
-                             let !bit = countTrailingZeros w
-                             VPM.unsafeWrite mv o (base + bit)
-                             goB (w .&. (w - 1)) (o + 1)
-                   in goB w0 outIdx
+                   in if w0 == 0
+                        then goW (wIdx + 1) outIdx
+                        else if w0 == maxBound
+                          then
+                            let goD !bit !o
+                                  | bit >= 64 = goW (wIdx + 1) o
+                                  | otherwise = do
+                                      VPM.unsafeWrite mv o (base + bit)
+                                      goD (bit + 1) (o + 1)
+                            in goD 0 outIdx
+                          else
+                            let goB !w !o
+                                  | w == 0    = goW (wIdx + 1) o
+                                  | otherwise = do
+                                      let !bit = countTrailingZeros w
+                                      VPM.unsafeWrite mv o (base + bit)
+                                      goB (w .&. (w - 1)) (o + 1)
+                            in goB w0 outIdx
          goW 0 0
 
 -- | APL /compress/ (@/@) for unboxed primitive vectors: extract elements of
@@ -601,13 +612,24 @@ maskCompressPrim m0 src
                      | otherwise  =
                          let !base = wIdx `shiftL` 6
                              !w0   = VP.unsafeIndex ws wIdx
-                             goB !w !o
-                               | w == 0    = goW (wIdx + 1) o
-                               | otherwise = do
-                                   let !bit = countTrailingZeros w
-                                   VPM.unsafeWrite mv o (VP.unsafeIndex src (base + bit))
-                                   goB (w .&. (w - 1)) (o + 1)
-                         in goB w0 outIdx
+                         in if w0 == 0
+                              then goW (wIdx + 1) outIdx
+                              else if w0 == maxBound
+                                then
+                                  let goD !bit !o
+                                        | bit >= 64 = goW (wIdx + 1) o
+                                        | otherwise = do
+                                            VPM.unsafeWrite mv o (VP.unsafeIndex src (base + bit))
+                                            goD (bit + 1) (o + 1)
+                                  in goD 0 outIdx
+                                else
+                                  let goB !w !o
+                                        | w == 0    = goW (wIdx + 1) o
+                                        | otherwise = do
+                                            let !bit = countTrailingZeros w
+                                            VPM.unsafeWrite mv o (VP.unsafeIndex src (base + bit))
+                                            goB (w .&. (w - 1)) (o + 1)
+                                  in goB w0 outIdx
                goW 0 0
 
 -- | APL /compress/ (@/@) for boxed vectors: extract elements of @src@ at
@@ -637,13 +659,24 @@ maskCompressBoxed m0 src
                      | otherwise  =
                          let !base = wIdx `shiftL` 6
                              !w0   = VP.unsafeIndex ws wIdx
-                             goB !w !o
-                               | w == 0    = goW (wIdx + 1) o
-                               | otherwise = do
-                                   let !bit = countTrailingZeros w
-                                   VM.unsafeWrite mv o (V.unsafeIndex src (base + bit))
-                                   goB (w .&. (w - 1)) (o + 1)
-                         in goB w0 outIdx
+                         in if w0 == 0
+                              then goW (wIdx + 1) outIdx
+                              else if w0 == maxBound
+                                then
+                                  let goD !bit !o
+                                        | bit >= 64 = goW (wIdx + 1) o
+                                        | otherwise = do
+                                            VM.unsafeWrite mv o (V.unsafeIndex src (base + bit))
+                                            goD (bit + 1) (o + 1)
+                                  in goD 0 outIdx
+                                else
+                                  let goB !w !o
+                                        | w == 0    = goW (wIdx + 1) o
+                                        | otherwise = do
+                                            let !bit = countTrailingZeros w
+                                            VM.unsafeWrite mv o (V.unsafeIndex src (base + bit))
+                                            goB (w .&. (w - 1)) (o + 1)
+                                  in goB w0 outIdx
                goW 0 0
 
 -- | Element-wise conditional selection (@if m[i] then a[i] else b[i]@) on
@@ -1173,12 +1206,21 @@ maskSumDouble m0 src
             | otherwise  =
                 let !base = wIdx `shiftL` 6
                     !w0   = VP.unsafeIndex ws wIdx
-                    goB !w !s
-                      | w == 0    = goW (wIdx + 1) s
-                      | otherwise =
-                          let !bit = countTrailingZeros w
-                          in goB (w .&. (w - 1)) (s + VP.unsafeIndex src (base + bit))
-                in goB w0 acc
+                in if w0 == 0
+                     then goW (wIdx + 1) acc
+                     else if w0 == maxBound
+                       then
+                         let goD !bit !s
+                               | bit >= 64 = goW (wIdx + 1) s
+                               | otherwise = goD (bit + 1) (s + VP.unsafeIndex src (base + bit))
+                         in goD 0 acc
+                       else
+                         let goB !w !s
+                               | w == 0    = goW (wIdx + 1) s
+                               | otherwise =
+                                   let !bit = countTrailingZeros w
+                                   in goB (w .&. (w - 1)) (s + VP.unsafeIndex src (base + bit))
+                         in goB w0 acc
       in goW 0 0.0
 
 -- | Sum @Int64@ elements at indices where @m@ is set:
@@ -1199,12 +1241,26 @@ maskSumInt64 m0 src
             | otherwise  =
                 let !base = wIdx `shiftL` 6
                     !w0   = VP.unsafeIndex ws wIdx
-                    goB !w !s
-                      | w == 0    = goW (wIdx + 1) s
-                      | otherwise =
-                          let !bit = countTrailingZeros w
-                          in goB (w .&. (w - 1)) (s + VP.unsafeIndex src (base + bit))
-                in goB w0 acc
+                in if w0 == 0
+                     then goW (wIdx + 1) acc
+                     else if w0 == maxBound
+                       then
+                         let goD !bit !s0 !s1 !s2 !s3
+                               | bit >= 64 = goW (wIdx + 1) (acc + s0 + s1 + s2 + s3)
+                               | otherwise =
+                                   goD (bit + 4)
+                                     (s0 + VP.unsafeIndex src (base + bit))
+                                     (s1 + VP.unsafeIndex src (base + bit + 1))
+                                     (s2 + VP.unsafeIndex src (base + bit + 2))
+                                     (s3 + VP.unsafeIndex src (base + bit + 3))
+                         in goD 0 0 0 0 0
+                       else
+                         let goB !w !s
+                               | w == 0    = goW (wIdx + 1) s
+                               | otherwise =
+                                   let !bit = countTrailingZeros w
+                                   in goB (w .&. (w - 1)) (s + VP.unsafeIndex src (base + bit))
+                         in goB w0 acc
       in goW 0 0
 
 -- | Masked inner product \(\sum_{i : \mathrm{bit}_i(m) = 1} a_i \cdot b_i\)
@@ -1226,13 +1282,24 @@ maskDotDouble m0 a b
             | otherwise  =
                 let !base = wIdx `shiftL` 6
                     !w0   = VP.unsafeIndex ws wIdx
-                    goB !w !s
-                      | w == 0    = goW (wIdx + 1) s
-                      | otherwise =
-                          let !bit = countTrailingZeros w
-                              !idx = base + bit
-                          in goB (w .&. (w - 1)) (s + VP.unsafeIndex a idx * VP.unsafeIndex b idx)
-                in goB w0 acc
+                in if w0 == 0
+                     then goW (wIdx + 1) acc
+                     else if w0 == maxBound
+                       then
+                         let goD !bit !s
+                               | bit >= 64 = goW (wIdx + 1) s
+                               | otherwise =
+                                   let !idx = base + bit
+                                   in goD (bit + 1) (s + VP.unsafeIndex a idx * VP.unsafeIndex b idx)
+                         in goD 0 acc
+                       else
+                         let goB !w !s
+                               | w == 0    = goW (wIdx + 1) s
+                               | otherwise =
+                                   let !bit = countTrailingZeros w
+                                       !idx = base + bit
+                                   in goB (w .&. (w - 1)) (s + VP.unsafeIndex a idx * VP.unsafeIndex b idx)
+                         in goB w0 acc
       in goW 0 0.0
 
 -- | Masked inner product \(\sum_{i : \mathrm{bit}_i(m) = 1} a_i \cdot \mathrm{fromIntegral}\;b_i\)
@@ -1257,13 +1324,24 @@ maskDotDoubleInt64 m0 a b
             | otherwise  =
                 let !base = wIdx `shiftL` 6
                     !w0   = VP.unsafeIndex ws wIdx
-                    goB !w !s
-                      | w == 0    = goW (wIdx + 1) s
-                      | otherwise =
-                          let !bit = countTrailingZeros w
-                              !idx = base + bit
-                          in goB (w .&. (w - 1)) (s + VP.unsafeIndex a idx * fromIntegral (VP.unsafeIndex b idx))
-                in goB w0 acc
+                in if w0 == 0
+                     then goW (wIdx + 1) acc
+                     else if w0 == maxBound
+                       then
+                         let goD !bit !s
+                               | bit >= 64 = goW (wIdx + 1) s
+                               | otherwise =
+                                   let !idx = base + bit
+                                   in goD (bit + 1) (s + VP.unsafeIndex a idx * fromIntegral (VP.unsafeIndex b idx))
+                         in goD 0 acc
+                       else
+                         let goB !w !s
+                               | w == 0    = goW (wIdx + 1) s
+                               | otherwise =
+                                   let !bit = countTrailingZeros w
+                                       !idx = base + bit
+                                   in goB (w .&. (w - 1)) (s + VP.unsafeIndex a idx * fromIntegral (VP.unsafeIndex b idx))
+                         in goB w0 acc
       in goW 0 0.0
 
 -- | Minimum non-@NaN@ @Double@ value over active indices of @m@:
@@ -1284,17 +1362,32 @@ maskMinDouble m0 src
             | otherwise  =
                 let !base = wIdx `shiftL` 6
                     !w0   = VP.unsafeIndex ws wIdx
-                    goB !w !s !c
-                      | w == 0    = goW (wIdx + 1) s c
-                      | otherwise =
-                          let !bit = countTrailingZeros w
-                              !x   = VP.unsafeIndex src (base + bit)
-                          in if isNaN x
-                               then goB (w .&. (w - 1)) s c
-                               else
-                                 let !c' = if s then (if x < c then x else c) else x
-                                 in goB (w .&. (w - 1)) True c'
-                in goB w0 seen cur
+                in if w0 == 0
+                     then goW (wIdx + 1) seen cur
+                     else if w0 == maxBound
+                       then
+                         let goD !bit !s !c
+                               | bit >= 64 = goW (wIdx + 1) s c
+                               | otherwise =
+                                   let !x = VP.unsafeIndex src (base + bit)
+                                   in if isNaN x
+                                        then goD (bit + 1) s c
+                                        else
+                                          let !c' = if s then (if x < c then x else c) else x
+                                          in goD (bit + 1) True c'
+                         in goD 0 seen cur
+                       else
+                         let goB !w !s !c
+                               | w == 0    = goW (wIdx + 1) s c
+                               | otherwise =
+                                   let !bit = countTrailingZeros w
+                                       !x   = VP.unsafeIndex src (base + bit)
+                                   in if isNaN x
+                                        then goB (w .&. (w - 1)) s c
+                                        else
+                                          let !c' = if s then (if x < c then x else c) else x
+                                          in goB (w .&. (w - 1)) True c'
+                         in goB w0 seen cur
       in goW 0 False 0.0
 
 -- | Maximum non-@NaN@ @Double@ value over active indices of @m@:
@@ -1315,17 +1408,32 @@ maskMaxDouble m0 src
             | otherwise  =
                 let !base = wIdx `shiftL` 6
                     !w0   = VP.unsafeIndex ws wIdx
-                    goB !w !s !c
-                      | w == 0    = goW (wIdx + 1) s c
-                      | otherwise =
-                          let !bit = countTrailingZeros w
-                              !x   = VP.unsafeIndex src (base + bit)
-                          in if isNaN x
-                               then goB (w .&. (w - 1)) s c
-                               else
-                                 let !c' = if s then (if x > c then x else c) else x
-                                 in goB (w .&. (w - 1)) True c'
-                in goB w0 seen cur
+                in if w0 == 0
+                     then goW (wIdx + 1) seen cur
+                     else if w0 == maxBound
+                       then
+                         let goD !bit !s !c
+                               | bit >= 64 = goW (wIdx + 1) s c
+                               | otherwise =
+                                   let !x = VP.unsafeIndex src (base + bit)
+                                   in if isNaN x
+                                        then goD (bit + 1) s c
+                                        else
+                                          let !c' = if s then (if x > c then x else c) else x
+                                          in goD (bit + 1) True c'
+                         in goD 0 seen cur
+                       else
+                         let goB !w !s !c
+                               | w == 0    = goW (wIdx + 1) s c
+                               | otherwise =
+                                   let !bit = countTrailingZeros w
+                                       !x   = VP.unsafeIndex src (base + bit)
+                                   in if isNaN x
+                                        then goB (w .&. (w - 1)) s c
+                                        else
+                                          let !c' = if s then (if x > c then x else c) else x
+                                          in goB (w .&. (w - 1)) True c'
+                         in goB w0 seen cur
       in goW 0 False 0.0
 
 -- | Single-pass Welford online statistics @(n, mean, m2)@ over active
@@ -1349,17 +1457,32 @@ maskWelfordDouble m0 src
             | otherwise  =
                 let !base = wIdx `shiftL` 6
                     !w0   = VP.unsafeIndex ws wIdx
-                    goB !w !k !mu !s2
-                      | w == 0    = goW (wIdx + 1) k mu s2
-                      | otherwise =
-                          let !bit = countTrailingZeros w
-                              !x   = VP.unsafeIndex src (base + bit)
-                              !k'  = k + 1
-                              !d1  = x - mu
-                              !mu' = mu + d1 / fromIntegral k'
-                              !d2  = x - mu'
-                          in goB (w .&. (w - 1)) k' mu' (s2 + d1 * d2)
-                in goB w0 n mean m2
+                in if w0 == 0
+                     then goW (wIdx + 1) n mean m2
+                     else if w0 == maxBound
+                       then
+                         let goD !bit !k !mu !s2
+                               | bit >= 64 = goW (wIdx + 1) k mu s2
+                               | otherwise =
+                                   let !x   = VP.unsafeIndex src (base + bit)
+                                       !k'  = k + 1
+                                       !d1  = x - mu
+                                       !mu' = mu + d1 / fromIntegral k'
+                                       !d2  = x - mu'
+                                   in goD (bit + 1) k' mu' (s2 + d1 * d2)
+                         in goD 0 n mean m2
+                       else
+                         let goB !w !k !mu !s2
+                               | w == 0    = goW (wIdx + 1) k mu s2
+                               | otherwise =
+                                   let !bit = countTrailingZeros w
+                                       !x   = VP.unsafeIndex src (base + bit)
+                                       !k'  = k + 1
+                                       !d1  = x - mu
+                                       !mu' = mu + d1 / fromIntegral k'
+                                       !d2  = x - mu'
+                                   in goB (w .&. (w - 1)) k' mu' (s2 + d1 * d2)
+                         in goB w0 n mean m2
       in goW 0 0 0.0 0.0
 
 -- | Convert a t'Mask' into a @0.0@ \/ @1.0@ @Double@ indicator vector of length @maskLen m@.

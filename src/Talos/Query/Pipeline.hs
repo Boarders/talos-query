@@ -9,6 +9,7 @@
 {-# LANGUAGE FunctionalDependencies #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -144,8 +145,8 @@ module Talos.Query.Pipeline
 
 import Control.DeepSeq (NFData)
 import Control.Monad.IO.Class (MonadIO, liftIO)
-import Control.Monad.ST (RealWorld, runST, stToIO)
-import Data.Bits (countTrailingZeros, shiftL, shiftR, (.&.), (.|.))
+import Control.Monad.ST (RealWorld, ST, runST, stToIO)
+import Data.Bits (countTrailingZeros, shiftL, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as LBS
@@ -169,6 +170,7 @@ import qualified Data.Vector.Mutable as VM
 import qualified Data.Vector.Primitive as VP
 import qualified Data.Vector.Primitive.Mutable as VPM
 import Data.Word (Word8, Word32, Word64)
+import GHC.Exts (isTrue#, reallyUnsafePtrEquality#)
 import GHC.Generics (Generic)
 import GHC.IO (unsafeDupablePerformIO)
 import GHC.OverloadedLabels (IsLabel(..))
@@ -198,8 +200,8 @@ import Talos.Query.HashAgg
   , assignTextGroupIds, dictKeysShort, dictSize, newRawKeyDict
   )
 import Talos.Query.Internal.Pipeline
-  ( GroupAgg(..), Query(..), QueryM(..), Sink(..), SinkM(..), Stage(..)
-  , StageM(..), composeStage, composeStageM, idStage
+  ( GroupAgg(..), GroupIds(..), Query(..), QueryM(..), Sink(..), SinkM(..)
+  , Stage(..), StageM(..), composeStage, composeStageM, idStage
   )
 import Talos.Query.Join
   ( RefTable(..), applyInnerJoin, applyLeftJoin )
@@ -1315,9 +1317,17 @@ sumInt64Of expr = Sink 0
 -- | Arithmetic mean \(\bar{x} = \frac{1}{n} \sum_{i=1}^{n} x_i\) of a
 -- @Double@ expression (returns 'Nothing' when \(n = 0\); flat and grouped).
 mean :: Expr s Double -> Sink s (Maybe Double)
-mean expr =
-  (\s n -> if n == 0 then Nothing else Just (s / fromIntegral n))
-    <$> sumOf expr <*> count
+mean expr = Sink (0.0 :: Double, 0 :: Int)
+  (\(!s, !n) bf ->
+     if maskNone (bfActive bf)
+       then Right (s, n)
+       else do
+         v <- evalDouble expr bf
+         Right (s + maskSumDouble (bfActive bf) v, n + maskCount (bfActive bf)))
+  (\(!s1, !n1) (!s2, !n2) -> (s1 + s2, n1 + n2))
+  (\(s, n) -> if n == 0 then Nothing else Just (s / fromIntegral n))
+  (Just (gMean expr))
+  (NeedCols (exprCols expr))
 
 -- | Masked arithmetic mean of @expr@ over active rows where @me@ holds
 -- (returns 'Nothing' when no active rows match @me@).
@@ -1678,7 +1688,80 @@ byHash = byWithFinalizer
 data ByFastState mstate gacc
   = ByEmpty
   | ByLive !(RawKeyDict RealWorld) !mstate
+  | ByDict8Live !(V.Vector T.Text) !(VPM.IOVector Word8) !mstate !(HM.HashMap SBS.ShortByteString gacc)
   | ByMerged !(HM.HashMap SBS.ShortByteString gacc)
+
+-- | Mark seen 8-bit dictionary codes into @seenB@ (a 256-byte L1 table) and
+-- verify every active code satisfies \(c < dLen\).
+{-# INLINE markSeenDict8 #-}
+markSeenDict8 :: T.Text -> Int -> VPM.IOVector Word8 -> Mask -> VP.Vector Word8 -> IO (Either QueryError ())
+markSeenDict8 colName !dLen seenB (Mask n ws) codes
+  | VP.length codes < n =
+      pure (Left (CustomQueryError ("Dictionary code vector shorter than batch in column: " <> colName)))
+  | dLen == 256 =
+      let !nw = VP.length ws
+          goW !wIdx
+            | wIdx >= nw = pure (Right ())
+            | otherwise  =
+                let !base = wIdx `shiftL` 6
+                    !w0   = VP.unsafeIndex ws wIdx
+                in if w0 == 0
+                     then goW (wIdx + 1)
+                     else if w0 == maxBound
+                       then
+                         let goD !bit
+                               | bit >= 64 = goW (wIdx + 1)
+                               | otherwise = do
+                                   let !c = fromIntegral (VP.unsafeIndex codes (base + bit)) :: Int
+                                   VPM.unsafeWrite seenB c 1
+                                   goD (bit + 1)
+                         in goD 0
+                       else
+                         let goB !w
+                               | w == 0    = goW (wIdx + 1)
+                               | otherwise = do
+                                   let !bit = countTrailingZeros w
+                                       !c   = fromIntegral (VP.unsafeIndex codes (base + bit)) :: Int
+                                   VPM.unsafeWrite seenB c 1
+                                   goB (w .&. (w - 1))
+                         in goB w0
+      in goW 0
+  | otherwise =
+      let !nw = VP.length ws
+          goW !wIdx
+            | wIdx >= nw = pure (Right ())
+            | otherwise  =
+                let !base = wIdx `shiftL` 6
+                    !w0   = VP.unsafeIndex ws wIdx
+                in if w0 == 0
+                     then goW (wIdx + 1)
+                     else if w0 == maxBound
+                       then
+                         let goD !bit
+                               | bit >= 64 = goW (wIdx + 1)
+                               | otherwise = do
+                                   let !c = fromIntegral (VP.unsafeIndex codes (base + bit)) :: Int
+                                   if c >= dLen
+                                     then pure (Left (CustomQueryError
+                                       ("Dictionary code out of bounds in column: " <> colName)))
+                                     else do
+                                       VPM.unsafeWrite seenB c 1
+                                       goD (bit + 1)
+                         in goD 0
+                       else
+                         let goB !w
+                               | w == 0    = goW (wIdx + 1)
+                               | otherwise = do
+                                   let !bit = countTrailingZeros w
+                                       !c   = fromIntegral (VP.unsafeIndex codes (base + bit)) :: Int
+                                   if c >= dLen
+                                     then pure (Left (CustomQueryError
+                                       ("Dictionary code out of bounds in column: " <> colName)))
+                                     else do
+                                       VPM.unsafeWrite seenB c 1
+                                       goB (w .&. (w - 1))
+                         in goB w0
+      in goW 0
 
 byWithFinalizer
   :: Monoid out
@@ -1706,26 +1789,136 @@ byWithFinalizer finalizeMap finalizeLive keyExpr (Sink a0 stepS mergeS doneS mGA
                   let !bfM = case bfMemo bf of
                                Just _  -> bf
                                Nothing -> attachBatchMemo bf
-                  eRes <- stepState ms bfM numG gidsVec
+                  eRes <- stepState ms bfM numG (GIdsInt gidsVec)
                   pure $ case eRes of
                     Left err -> Left err
                     Right () -> Right (dict, ms)
 
+        dictAllUnique :: V.Vector T.Text -> Bool
+        dictAllUnique d =
+          let !n = V.length d
+              go !i !seen
+                | i >= n    = True
+                | otherwise =
+                    let !t = V.unsafeIndex d i
+                    in if HM.member t seen
+                         then False
+                         else go (i + 1) (HM.insert t () seen)
+          in go 0 HM.empty
+
+        lookupDict8Key bf = case keyExpr of
+          EColText name -> case lookupDictTextCol name bf of
+            Just (Right (codes, colDict)) | V.length colDict <= 256 -> Just (name, codes, colDict)
+            _ -> Nothing
+          _ -> Nothing
+
+        stepIntoDict8 colName colDict seenB ms codes bf = do
+          let !dLen = V.length colDict
+          eOk <- markSeenDict8 colName dLen seenB (bfActive bf) codes
+          case eOk of
+            Left err -> pure (Left err)
+            Right () -> do
+              let !bfM = case bfMemo bf of
+                           Just _  -> bf
+                           Nothing -> attachBatchMemo bf
+              stepState ms bfM dLen (GIds8 codes)
+
+        flushDict8Into colDict seenB ms !accMap = unsafeDupablePerformIO $ do
+          let !dLen = V.length colDict
+          vs <- snapState ms dLen
+          let go !m !i
+                | i >= dLen = pure m
+                | otherwise = do
+                    !s <- VPM.unsafeRead seenB i
+                    if s == 0
+                      then go m (i + 1)
+                      else do
+                        let !k = SBS.toShort (TE.encodeUtf8 (V.unsafeIndex colDict i))
+                            !v = V.unsafeIndex vs i
+                        go (HM.insertWith (flip mergeG) k v m) (i + 1)
+          go accMap 0
+
         stepBatch !st bf
           | maskNone (bfActive bf) = Right st
-          | otherwise = unsafeDupablePerformIO $ case st of
-              ByLive d m -> fmap (uncurry ByLive) <$> stepIntoLive d m bf
-              ByEmpty -> do
-                d <- stToIO (newRawKeyDict 64)
-                m <- mkState
-                fmap (uncurry ByLive) <$> stepIntoLive d m bf
-              ByMerged accMap -> do
-                d <- stToIO (newRawKeyDict 64)
-                m <- mkState
-                res <- stepIntoLive d m bf
-                pure $ case res of
-                  Left err       -> Left err
-                  Right (d', m') -> Right (ByMerged (foldLiveInto (flip mergeG) d' m' accMap))
+          | otherwise = unsafeDupablePerformIO $ case lookupDict8Key bf of
+              Just (colName, codes, colDict) -> case st of
+                ByDict8Live curDict seenB ms accMap
+                  | isTrue# (reallyUnsafePtrEquality# curDict colDict) -> do
+                      eRes <- stepIntoDict8 colName curDict seenB ms codes bf
+                      pure $ case eRes of
+                        Left err -> Left err
+                        Right () -> Right (ByDict8Live curDict seenB ms accMap)
+                  | dictAllUnique colDict -> do
+                      let !accMap' = flushDict8Into curDict seenB ms accMap
+                          !dLen    = V.length colDict
+                      seenB' <- VPM.replicate dLen (0 :: Word8)
+                      ms'    <- mkState
+                      ensState ms' dLen
+                      eRes <- stepIntoDict8 colName colDict seenB' ms' codes bf
+                      pure $ case eRes of
+                        Left err -> Left err
+                        Right () -> Right (ByDict8Live colDict seenB' ms' accMap')
+                  | otherwise -> do
+                      let !accMap' = flushDict8Into curDict seenB ms accMap
+                      d <- stToIO (newRawKeyDict 64)
+                      m <- mkState
+                      res <- stepIntoLive d m bf
+                      pure $ case res of
+                        Left err       -> Left err
+                        Right (d', m') -> Right (ByMerged (foldLiveInto (flip mergeG) d' m' accMap'))
+                ByEmpty
+                  | dictAllUnique colDict -> do
+                      let !dLen = V.length colDict
+                      seenB <- VPM.replicate dLen (0 :: Word8)
+                      ms    <- mkState
+                      ensState ms dLen
+                      eRes <- stepIntoDict8 colName colDict seenB ms codes bf
+                      pure $ case eRes of
+                        Left err -> Left err
+                        Right () -> Right (ByDict8Live colDict seenB ms HM.empty)
+                  | otherwise -> do
+                      d <- stToIO (newRawKeyDict 64)
+                      m <- mkState
+                      fmap (uncurry ByLive) <$> stepIntoLive d m bf
+                ByMerged accMap
+                  | dictAllUnique colDict -> do
+                      let !dLen = V.length colDict
+                      seenB <- VPM.replicate dLen (0 :: Word8)
+                      ms    <- mkState
+                      ensState ms dLen
+                      eRes <- stepIntoDict8 colName colDict seenB ms codes bf
+                      pure $ case eRes of
+                        Left err -> Left err
+                        Right () -> Right (ByDict8Live colDict seenB ms accMap)
+                  | otherwise -> do
+                      d <- stToIO (newRawKeyDict 64)
+                      m <- mkState
+                      res <- stepIntoLive d m bf
+                      pure $ case res of
+                        Left err       -> Left err
+                        Right (d', m') -> Right (ByMerged (foldLiveInto (flip mergeG) d' m' accMap))
+                ByLive d m -> fmap (uncurry ByLive) <$> stepIntoLive d m bf
+              Nothing -> case st of
+                ByLive d m -> fmap (uncurry ByLive) <$> stepIntoLive d m bf
+                ByEmpty -> do
+                  d <- stToIO (newRawKeyDict 64)
+                  m <- mkState
+                  fmap (uncurry ByLive) <$> stepIntoLive d m bf
+                ByDict8Live curDict seenB ms accMap -> do
+                  let !accMap' = flushDict8Into curDict seenB ms accMap
+                  d <- stToIO (newRawKeyDict 64)
+                  m <- mkState
+                  res <- stepIntoLive d m bf
+                  pure $ case res of
+                    Left err       -> Left err
+                    Right (d', m') -> Right (ByMerged (foldLiveInto (flip mergeG) d' m' accMap'))
+                ByMerged accMap -> do
+                  d <- stToIO (newRawKeyDict 64)
+                  m <- mkState
+                  res <- stepIntoLive d m bf
+                  pure $ case res of
+                    Left err       -> Left err
+                    Right (d', m') -> Right (ByMerged (foldLiveInto (flip mergeG) d' m' accMap))
 
         foldLiveInto f dict ms !accMap = unsafeDupablePerformIO $ do
           !numG <- stToIO (dictSize dict)
@@ -1736,6 +1929,11 @@ byWithFinalizer finalizeMap finalizeLive keyExpr (Sink a0 stepS mergeS doneS mGA
                 | otherwise = go (HM.insertWith f (V.unsafeIndex ks i) (V.unsafeIndex vs i) m) (i + 1)
           pure (go accMap 0)
 
+        toMergedMap ByEmpty = HM.empty
+        toMergedMap (ByMerged m) = m
+        toMergedMap (ByLive d m) = foldLiveInto (flip mergeG) d m HM.empty
+        toMergedMap (ByDict8Live d s m acc) = flushDict8Into d s m acc
+
         mergeBy ByEmpty b = b
         mergeBy a ByEmpty = a
         mergeBy (ByMerged mA) (ByMerged mB) = ByMerged (HM.unionWith mergeG mA mB)
@@ -1744,9 +1942,11 @@ byWithFinalizer finalizeMap finalizeLive keyExpr (Sink a0 stepS mergeS doneS mGA
         mergeBy (ByLive dA mA) (ByLive dB mB) =
           let !mapA = foldLiveInto (flip mergeG) dA mA HM.empty
           in ByMerged (foldLiveInto (flip mergeG) dB mB mapA)
+        mergeBy a b = ByMerged (HM.unionWith mergeG (toMergedMap a) (toMergedMap b))
 
         doneBy ByEmpty      = mempty
         doneBy (ByMerged m) = finalizeMap doneG m
+        doneBy (ByDict8Live d s m acc) = finalizeMap doneG (flushDict8Into d s m acc)
         doneBy (ByLive dict ms) = unsafeDupablePerformIO $ do
           !numG <- stToIO (dictSize dict)
           ks <- stToIO (dictKeysShort dict)
@@ -1964,7 +2164,7 @@ countByWord8 keyExpr =
 
 data ByW8State mstate gacc
   = ByW8Empty
-  | ByW8Live   !(VPM.IOVector Word64) !mstate
+  | ByW8Live   !(VPM.IOVector Word8) !mstate
   | ByW8Merged !(M.Map Word8 gacc)
 
 -- | Dense 256-slot grouped aggregation on @keyExpr@ without hashing.
@@ -1984,11 +2184,10 @@ byWord8 keyExpr (Sink a0 stepS mergeS doneS mGA skCols) =
     Just (GroupAgg mkState ensState stepState snapState mergeG doneG) ->
       Sink ByW8Empty stepBatch mergeBy doneBy Nothing allCols
       where
-        stepIntoW8Live seen ms tags bf = do
-          let !(Mask n ws) = bfActive bf
+        stepIntoW8Live seenB ms tags bf = do
+          let !(Mask _ ws) = bfActive bf
               !nw = VP.length ws
-          gidsM <- VPM.unsafeNew n
-          let fillW !wIdx
+              fillW !wIdx
                 | wIdx >= nw = pure ()
                 | otherwise  =
                     let !base = wIdx `shiftL` 6
@@ -2000,13 +2199,8 @@ byWord8 keyExpr (Sink a0 stepS mergeS doneS mGA skCols) =
                              let fillD !bit
                                    | bit >= 64 = fillW (wIdx + 1)
                                    | otherwise = do
-                                       let !idx = base + bit
-                                           !g   = fromIntegral (VP.unsafeIndex tags idx) :: Int
-                                           !sw  = g `shiftR` 6
-                                           !sb  = g .&. 63
-                                       VPM.unsafeWrite gidsM idx g
-                                       !oldS <- VPM.unsafeRead seen sw
-                                       VPM.unsafeWrite seen sw (oldS .|. (1 `shiftL` sb))
+                                       let !g = fromIntegral (VP.unsafeIndex tags (base + bit)) :: Int
+                                       VPM.unsafeWrite seenB g 1
                                        fillD (bit + 1)
                              in fillD 0
                            else
@@ -2014,24 +2208,18 @@ byWord8 keyExpr (Sink a0 stepS mergeS doneS mGA skCols) =
                                    | w == 0    = fillW (wIdx + 1)
                                    | otherwise = do
                                        let !bit = countTrailingZeros w
-                                           !idx = base + bit
-                                           !g   = fromIntegral (VP.unsafeIndex tags idx) :: Int
-                                           !sw  = g `shiftR` 6
-                                           !sb  = g .&. 63
-                                       VPM.unsafeWrite gidsM idx g
-                                       !oldS <- VPM.unsafeRead seen sw
-                                       VPM.unsafeWrite seen sw (oldS .|. (1 `shiftL` sb))
+                                           !g   = fromIntegral (VP.unsafeIndex tags (base + bit)) :: Int
+                                       VPM.unsafeWrite seenB g 1
                                        fillB (w .&. (w - 1))
                              in fillB w0
           fillW 0
-          gidsVec <- VP.unsafeFreeze gidsM
           let !bfM = case bfMemo bf of
                        Just _  -> bf
                        Nothing -> attachBatchMemo bf
-          eRes <- stepState ms bfM 256 gidsVec
+          eRes <- stepState ms bfM 256 (GIds8 tags)
           pure $ case eRes of
             Left err -> Left err
-            Right () -> Right (seen, ms)
+            Right () -> Right (seenB, ms)
 
         stepBatch !st bf
           | maskNone (bfActive bf) = Right st
@@ -2040,12 +2228,12 @@ byWord8 keyExpr (Sink a0 stepS mergeS doneS mGA skCols) =
               Right tags -> unsafeDupablePerformIO $ case st of
                 ByW8Live s m -> fmap (uncurry ByW8Live) <$> stepIntoW8Live s m tags bf
                 ByW8Empty -> do
-                  s <- VPM.replicate 4 (0 :: Word64)
+                  s <- VPM.replicate 256 (0 :: Word8)
                   m <- mkState
                   ensState m 256
                   fmap (uncurry ByW8Live) <$> stepIntoW8Live s m tags bf
                 ByW8Merged accMap -> do
-                  s <- VPM.replicate 4 (0 :: Word64)
+                  s <- VPM.replicate 256 (0 :: Word8)
                   m <- mkState
                   ensState m 256
                   res <- stepIntoW8Live s m tags bf
@@ -2053,21 +2241,16 @@ byWord8 keyExpr (Sink a0 stepS mergeS doneS mGA skCols) =
                     Left err       -> Left err
                     Right (s', m') -> Right (ByW8Merged (M.unionWith mergeG accMap (snapLiveToMap s' m')))
 
-        snapLiveToMap seen ms = unsafeDupablePerformIO $ do
+        snapLiveToMap seenB ms = unsafeDupablePerformIO $ do
           vs <- snapState ms 256
-          s0 <- VPM.unsafeRead seen 0
-          s1 <- VPM.unsafeRead seen 1
-          s2 <- VPM.unsafeRead seen 2
-          s3 <- VPM.unsafeRead seen 3
-          let extractW !baseG !w0 !acc = go w0 acc
-                where
-                  go 0 !a = a
-                  go !w !a =
-                    let !bit = countTrailingZeros w
-                        !g   = baseG + bit
-                    in go (w .&. (w - 1)) ((fromIntegral g :: Word8, V.unsafeIndex vs g) : a)
-              !pairs = reverse (extractW 192 s3 (extractW 128 s2 (extractW 64 s1 (extractW 0 s0 []))))
-          pure (M.fromAscList pairs)
+          let go !i !acc
+                | i < 0     = pure (M.fromAscList acc)
+                | otherwise = do
+                    !s <- VPM.unsafeRead seenB i
+                    if s == 0
+                      then go (i - 1) acc
+                      else go (i - 1) ((fromIntegral i :: Word8, V.unsafeIndex vs i) : acc)
+          go 255 []
 
         mergeBy ByW8Empty b = b
         mergeBy a ByW8Empty = a
@@ -2174,29 +2357,148 @@ ensureGrowBoxed (GrowBoxed ref def) !needed = do
       VM.set (VM.unsafeSlice cap (newCap - cap) mv') def
       writeIORef ref mv'
 
+-- | 3-way active-bit traversal over 'GroupIds' (IO): skips zero words, runs a
+-- counted @0..63@ dense loop on @maxBound@ words (breaking the serial
+-- @countTrailingZeros@\/@w .&. (w - 1)@ dependency), and uses @countTrailingZeros@
+-- on partial words.
+{-# INLINE forEachActiveGid #-}
+forEachActiveGid :: Mask -> GroupIds -> (Int -> Int -> IO ()) -> IO ()
+forEachActiveGid (Mask _ ws) gids body = case gids of
+  GIds8 v8 ->
+    let !nw = VP.length ws
+        goW !wIdx
+          | wIdx >= nw = pure ()
+          | otherwise  =
+              let !base = wIdx `shiftL` 6
+                  !w0   = VP.unsafeIndex ws wIdx
+              in if w0 == 0
+                   then goW (wIdx + 1)
+                   else if w0 == maxBound
+                     then
+                       let goD !bit
+                             | bit >= 64 = goW (wIdx + 1)
+                             | otherwise = do
+                                 let !idx = base + bit
+                                     !gid = fromIntegral (VP.unsafeIndex v8 idx) :: Int
+                                 body idx gid
+                                 goD (bit + 1)
+                       in goD 0
+                     else
+                       let goB !w
+                             | w == 0    = goW (wIdx + 1)
+                             | otherwise = do
+                                 let !bit = countTrailingZeros w
+                                     !idx = base + bit
+                                     !gid = fromIntegral (VP.unsafeIndex v8 idx) :: Int
+                                 body idx gid
+                                 goB (w .&. (w - 1))
+                       in goB w0
+    in goW 0
+  GIdsInt vi ->
+    let !nw = VP.length ws
+        goW !wIdx
+          | wIdx >= nw = pure ()
+          | otherwise  =
+              let !base = wIdx `shiftL` 6
+                  !w0   = VP.unsafeIndex ws wIdx
+              in if w0 == 0
+                   then goW (wIdx + 1)
+                   else if w0 == maxBound
+                     then
+                       let goD !bit
+                             | bit >= 64 = goW (wIdx + 1)
+                             | otherwise = do
+                                 let !idx = base + bit
+                                     !gid = VP.unsafeIndex vi idx
+                                 body idx gid
+                                 goD (bit + 1)
+                       in goD 0
+                     else
+                       let goB !w
+                             | w == 0    = goW (wIdx + 1)
+                             | otherwise = do
+                                 let !bit = countTrailingZeros w
+                                     !idx = base + bit
+                                     !gid = VP.unsafeIndex vi idx
+                                 body idx gid
+                                 goB (w .&. (w - 1))
+                       in goB w0
+    in goW 0
+
+{-# INLINE forEachActiveGidST #-}
+forEachActiveGidST :: Mask -> GroupIds -> (Int -> Int -> ST st ()) -> ST st ()
+forEachActiveGidST (Mask _ ws) gids body = case gids of
+  GIds8 v8 ->
+    let !nw = VP.length ws
+        goW !wIdx
+          | wIdx >= nw = pure ()
+          | otherwise  =
+              let !base = wIdx `shiftL` 6
+                  !w0   = VP.unsafeIndex ws wIdx
+              in if w0 == 0
+                   then goW (wIdx + 1)
+                   else if w0 == maxBound
+                     then
+                       let goD !bit
+                             | bit >= 64 = goW (wIdx + 1)
+                             | otherwise = do
+                                 let !idx = base + bit
+                                     !gid = fromIntegral (VP.unsafeIndex v8 idx) :: Int
+                                 body idx gid
+                                 goD (bit + 1)
+                       in goD 0
+                     else
+                       let goB !w
+                             | w == 0    = goW (wIdx + 1)
+                             | otherwise = do
+                                 let !bit = countTrailingZeros w
+                                     !idx = base + bit
+                                     !gid = fromIntegral (VP.unsafeIndex v8 idx) :: Int
+                                 body idx gid
+                                 goB (w .&. (w - 1))
+                       in goB w0
+    in goW 0
+  GIdsInt vi ->
+    let !nw = VP.length ws
+        goW !wIdx
+          | wIdx >= nw = pure ()
+          | otherwise  =
+              let !base = wIdx `shiftL` 6
+                  !w0   = VP.unsafeIndex ws wIdx
+              in if w0 == 0
+                   then goW (wIdx + 1)
+                   else if w0 == maxBound
+                     then
+                       let goD !bit
+                             | bit >= 64 = goW (wIdx + 1)
+                             | otherwise = do
+                                 let !idx = base + bit
+                                     !gid = VP.unsafeIndex vi idx
+                                 body idx gid
+                                 goD (bit + 1)
+                       in goD 0
+                     else
+                       let goB !w
+                             | w == 0    = goW (wIdx + 1)
+                             | otherwise = do
+                                 let !bit = countTrailingZeros w
+                                     !idx = base + bit
+                                     !gid = VP.unsafeIndex vi idx
+                                 body idx gid
+                                 goB (w .&. (w - 1))
+                       in goB w0
+    in goW 0
+
 gCount :: GroupAgg s Int
 gCount = GroupAgg
   (newGrowPrim (0 :: Int))
   ensureGrowPrim
   (\(GrowPrim ref _) bf _ gids -> do
      mv <- readIORef ref
-     let !(Mask _ ws) = bfActive bf
-         !nw = VP.length ws
-         goW !wIdx
-           | wIdx >= nw = pure (Right ())
-           | otherwise  =
-               let !base = wIdx `shiftL` 6
-                   !w0   = VP.unsafeIndex ws wIdx
-                   goB !w
-                     | w == 0    = goW (wIdx + 1)
-                     | otherwise = do
-                         let !bit = countTrailingZeros w
-                             !gid = VP.unsafeIndex gids (base + bit)
-                         !cur <- VPM.unsafeRead mv gid
-                         VPM.unsafeWrite mv gid (cur + 1)
-                         goB (w .&. (w - 1))
-               in goB w0
-     goW 0)
+     forEachActiveGid (bfActive bf) gids $ \_ !gid -> do
+       !cur <- VPM.unsafeRead mv gid
+       VPM.unsafeWrite mv gid (cur + 1)
+     pure (Right ()))
   (\(GrowPrim ref _) k -> do
      mv <- readIORef ref
      V.generateM k (VPM.unsafeRead mv))
@@ -2208,24 +2510,12 @@ gCountWhere me = GroupAgg
   ensureGrowPrim
   (\(GrowPrim ref _) bf _ gids -> case evalMask me bf of
      Left err -> pure (Left err)
-     Right (Mask _ ws) -> do
+     Right m  -> do
        mv <- readIORef ref
-       let !nw = VP.length ws
-           goW !wIdx
-             | wIdx >= nw = pure (Right ())
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     goB !w
-                       | w == 0    = goW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !gid = VP.unsafeIndex gids (base + bit)
-                           !cur <- VPM.unsafeRead mv gid
-                           VPM.unsafeWrite mv gid (cur + 1)
-                           goB (w .&. (w - 1))
-                 in goB w0
-       goW 0)
+       forEachActiveGid m gids $ \_ !gid -> do
+         !cur <- VPM.unsafeRead mv gid
+         VPM.unsafeWrite mv gid (cur + 1)
+       pure (Right ()))
   (\(GrowPrim ref _) k -> do
      mv <- readIORef ref
      V.generateM k (VPM.unsafeRead mv))
@@ -2239,24 +2529,10 @@ gSum expr = GroupAgg
      Left err -> pure (Left err)
      Right vals -> do
        mv <- readIORef ref
-       let !(Mask _ ws) = bfActive bf
-           !nw = VP.length ws
-           goW !wIdx
-             | wIdx >= nw = pure (Right ())
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     goB !w
-                       | w == 0    = goW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !idx = base + bit
-                               !gid = VP.unsafeIndex gids idx
-                           !cur <- VPM.unsafeRead mv gid
-                           VPM.unsafeWrite mv gid (cur + VP.unsafeIndex vals idx)
-                           goB (w .&. (w - 1))
-                 in goB w0
-       goW 0)
+       forEachActiveGid (bfActive bf) gids $ \ !idx !gid -> do
+         !cur <- VPM.unsafeRead mv gid
+         VPM.unsafeWrite mv gid (cur + VP.unsafeIndex vals idx)
+       pure (Right ()))
   (\(GrowPrim ref _) k -> do
      mv <- readIORef ref
      V.generateM k (VPM.unsafeRead mv))
@@ -2270,28 +2546,36 @@ gSumInt64 expr = GroupAgg
      Left err -> pure (Left err)
      Right vals -> do
        mv <- readIORef ref
-       let !(Mask _ ws) = bfActive bf
-           !nw = VP.length ws
-           goW !wIdx
-             | wIdx >= nw = pure (Right ())
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     goB !w
-                       | w == 0    = goW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !idx = base + bit
-                               !gid = VP.unsafeIndex gids idx
-                           !cur <- VPM.unsafeRead mv gid
-                           VPM.unsafeWrite mv gid (cur + VP.unsafeIndex vals idx)
-                           goB (w .&. (w - 1))
-                 in goB w0
-       goW 0)
+       forEachActiveGid (bfActive bf) gids $ \ !idx !gid -> do
+         !cur <- VPM.unsafeRead mv gid
+         VPM.unsafeWrite mv gid (cur + VP.unsafeIndex vals idx)
+       pure (Right ()))
   (\(GrowPrim ref _) k -> do
      mv <- readIORef ref
      V.generateM k (VPM.unsafeRead mv))
   (+) id
+
+gMean :: Expr s Double -> GroupAgg s (Maybe Double)
+gMean expr = GroupAgg
+  ((,) <$> newGrowPrim (0.0 :: Double) <*> newGrowPrim (0 :: Int))
+  (\(gS, gC) k -> ensureGrowPrim gS k >> ensureGrowPrim gC k)
+  (\(GrowPrim rS _, GrowPrim rC _) bf _ gids -> case evalDouble expr bf of
+     Left err -> pure (Left err)
+     Right vals -> do
+       mS <- readIORef rS
+       mC <- readIORef rC
+       forEachActiveGid (bfActive bf) gids $ \ !idx !gid -> do
+         !cs <- VPM.unsafeRead mS gid
+         !cc <- VPM.unsafeRead mC gid
+         VPM.unsafeWrite mS gid (cs + VP.unsafeIndex vals idx)
+         VPM.unsafeWrite mC gid (cc + 1)
+       pure (Right ()))
+  (\(GrowPrim rS _, GrowPrim rC _) k -> do
+     mS <- readIORef rS
+     mC <- readIORef rC
+     V.generateM k (\i -> (,) <$> VPM.unsafeRead mS i <*> VPM.unsafeRead mC i))
+  (\(!s1, !c1) (!s2, !c2) -> (s1 + s2, c1 + c2))
+  (\(s, n) -> if n == 0 then Nothing else Just (s / fromIntegral n))
 
 gVariance :: Expr s Double -> GroupAgg s (Maybe Double)
 gVariance expr = GroupAgg
@@ -2303,34 +2587,20 @@ gVariance expr = GroupAgg
        mN  <- readIORef rN
        mMu <- readIORef rMu
        mM2 <- readIORef rM2
-       let !(Mask _ ws) = bfActive bf
-           !nw = VP.length ws
-           goW !wIdx
-             | wIdx >= nw = pure (Right ())
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     goB !w
-                       | w == 0    = goW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !idx = base + bit
-                               !gid = VP.unsafeIndex gids idx
-                               !x   = VP.unsafeIndex vals idx
-                           !n0  <- VPM.unsafeRead mN gid
-                           !mu0 <- VPM.unsafeRead mMu gid
-                           !m20 <- VPM.unsafeRead mM2 gid
-                           let !n1  = n0 + 1
-                               !d1  = x - mu0
-                               !mu1 = mu0 + d1 / fromIntegral n1
-                               !d2  = x - mu1
-                               !m21 = m20 + d1 * d2
-                           VPM.unsafeWrite mN  gid n1
-                           VPM.unsafeWrite mMu gid mu1
-                           VPM.unsafeWrite mM2 gid m21
-                           goB (w .&. (w - 1))
-                 in goB w0
-       goW 0)
+       forEachActiveGid (bfActive bf) gids $ \ !idx !gid -> do
+         let !x = VP.unsafeIndex vals idx
+         !n0  <- VPM.unsafeRead mN gid
+         !mu0 <- VPM.unsafeRead mMu gid
+         !m20 <- VPM.unsafeRead mM2 gid
+         let !n1  = n0 + 1
+             !d1  = x - mu0
+             !mu1 = mu0 + d1 / fromIntegral n1
+             !d2  = x - mu1
+             !m21 = m20 + d1 * d2
+         VPM.unsafeWrite mN  gid n1
+         VPM.unsafeWrite mMu gid mu1
+         VPM.unsafeWrite mM2 gid m21
+       pure (Right ()))
   (\(GrowPrim rN _, GrowPrim rMu _, GrowPrim rM2 _) k -> do
      mN  <- readIORef rN
      mMu <- readIORef rMu
@@ -2350,28 +2620,14 @@ gVwap pxExpr qtyExpr = GroupAgg
        (Right pxs, Right qtys) -> do
          mNum <- readIORef rNum
          mDen <- readIORef rDen
-         let !(Mask _ ws) = bfActive bf
-             !nw = VP.length ws
-             goW !wIdx
-               | wIdx >= nw = pure (Right ())
-               | otherwise  =
-                   let !base = wIdx `shiftL` 6
-                       !w0   = VP.unsafeIndex ws wIdx
-                       goB !w
-                         | w == 0    = goW (wIdx + 1)
-                         | otherwise = do
-                             let !bit = countTrailingZeros w
-                                 !idx = base + bit
-                                 !gid = VP.unsafeIndex gids idx
-                                 !p   = VP.unsafeIndex pxs idx
-                                 !q   = VP.unsafeIndex qtys idx
-                             !cn <- VPM.unsafeRead mNum gid
-                             !cd <- VPM.unsafeRead mDen gid
-                             VPM.unsafeWrite mNum gid (cn + p * fromIntegral q)
-                             VPM.unsafeWrite mDen gid (cd + q)
-                             goB (w .&. (w - 1))
-                   in goB w0
-         goW 0)
+         forEachActiveGid (bfActive bf) gids $ \ !idx !gid -> do
+           let !p = VP.unsafeIndex pxs idx
+               !q = VP.unsafeIndex qtys idx
+           !cn <- VPM.unsafeRead mNum gid
+           !cd <- VPM.unsafeRead mDen gid
+           VPM.unsafeWrite mNum gid (cn + p * fromIntegral q)
+           VPM.unsafeWrite mDen gid (cd + q)
+         pure (Right ()))
   (\(GrowPrim rNum _, GrowPrim rDen _) k -> do
      mNum <- readIORef rNum
      mDen <- readIORef rDen
@@ -2388,32 +2644,18 @@ gMin expr = GroupAgg
      Right vals -> do
        mHas <- readIORef rHas
        mVal <- readIORef rVal
-       let !(Mask _ ws) = bfActive bf
-           !nw = VP.length ws
-           goW !wIdx
-             | wIdx >= nw = pure (Right ())
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     goB !w
-                       | w == 0    = goW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !idx = base + bit
-                               !gid = VP.unsafeIndex gids idx
-                               !x   = VP.unsafeIndex vals idx
-                           if isNaN x
-                             then pure ()
-                             else do
-                               !h <- VPM.unsafeRead mHas gid
-                               if h == 0
-                                 then VPM.unsafeWrite mHas gid 1 >> VPM.unsafeWrite mVal gid x
-                                 else do
-                                   !cur <- VPM.unsafeRead mVal gid
-                                   if x < cur then VPM.unsafeWrite mVal gid x else pure ()
-                           goB (w .&. (w - 1))
-                 in goB w0
-       goW 0)
+       forEachActiveGid (bfActive bf) gids $ \ !idx !gid -> do
+         let !x = VP.unsafeIndex vals idx
+         if isNaN x
+           then pure ()
+           else do
+             !h <- VPM.unsafeRead mHas gid
+             if h == 0
+               then VPM.unsafeWrite mHas gid 1 >> VPM.unsafeWrite mVal gid x
+               else do
+                 !cur <- VPM.unsafeRead mVal gid
+                 if x < cur then VPM.unsafeWrite mVal gid x else pure ()
+       pure (Right ()))
   (\(GrowPrim rHas _, GrowPrim rVal _) k -> do
      mHas <- readIORef rHas
      mVal <- readIORef rVal
@@ -2432,32 +2674,18 @@ gMax expr = GroupAgg
      Right vals -> do
        mHas <- readIORef rHas
        mVal <- readIORef rVal
-       let !(Mask _ ws) = bfActive bf
-           !nw = VP.length ws
-           goW !wIdx
-             | wIdx >= nw = pure (Right ())
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     goB !w
-                       | w == 0    = goW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !idx = base + bit
-                               !gid = VP.unsafeIndex gids idx
-                               !x   = VP.unsafeIndex vals idx
-                           if isNaN x
-                             then pure ()
-                             else do
-                               !h <- VPM.unsafeRead mHas gid
-                               if h == 0
-                                 then VPM.unsafeWrite mHas gid 1 >> VPM.unsafeWrite mVal gid x
-                                 else do
-                                   !cur <- VPM.unsafeRead mVal gid
-                                   if x > cur then VPM.unsafeWrite mVal gid x else pure ()
-                           goB (w .&. (w - 1))
-                 in goB w0
-       goW 0)
+       forEachActiveGid (bfActive bf) gids $ \ !idx !gid -> do
+         let !x = VP.unsafeIndex vals idx
+         if isNaN x
+           then pure ()
+           else do
+             !h <- VPM.unsafeRead mHas gid
+             if h == 0
+               then VPM.unsafeWrite mHas gid 1 >> VPM.unsafeWrite mVal gid x
+               else do
+                 !cur <- VPM.unsafeRead mVal gid
+                 if x > cur then VPM.unsafeWrite mVal gid x else pure ()
+       pure (Right ()))
   (\(GrowPrim rHas _, GrowPrim rVal _) k -> do
      mHas <- readIORef rHas
      mVal <- readIORef rVal
@@ -2478,25 +2706,11 @@ gTopK topN expr = GroupAgg
          Left err -> pure (Left err)
          Right vals -> do
            mv <- readIORef ref
-           let !(Mask _ ws) = bfActive bf
-               !nw = VP.length ws
-               goW !wIdx
-                 | wIdx >= nw = pure (Right ())
-                 | otherwise  =
-                     let !base = wIdx `shiftL` 6
-                         !w0   = VP.unsafeIndex ws wIdx
-                         goB !w
-                           | w == 0    = goW (wIdx + 1)
-                           | otherwise = do
-                               let !bit = countTrailingZeros w
-                                   !idx = base + bit
-                                   !gid = VP.unsafeIndex gids idx
-                                   !x   = VP.unsafeIndex vals idx
-                               cur <- VM.unsafeRead mv gid
-                               VM.unsafeWrite mv gid (insertTopK topN x cur)
-                               goB (w .&. (w - 1))
-                     in goB w0
-           goW 0)
+           forEachActiveGid (bfActive bf) gids $ \ !idx !gid -> do
+             let !x = VP.unsafeIndex vals idx
+             cur <- VM.unsafeRead mv gid
+             VM.unsafeWrite mv gid (insertTopK topN x cur)
+           pure (Right ()))
   (\(GrowBoxed ref _) k -> do
      mv <- readIORef ref
      V.generateM k (VM.unsafeRead mv))
@@ -2504,42 +2718,7 @@ gTopK topN expr = GroupAgg
   id
 
 gFirstDouble :: Expr s Double -> GroupAgg s (Maybe Double)
-gFirstDouble expr = GroupAgg
-  ((,) <$> newGrowPrim (0 :: Word8) <*> newGrowPrim (0.0 :: Double))
-  (\(gHas, gVal) k -> ensureGrowPrim gHas k >> ensureGrowPrim gVal k)
-  (\(GrowPrim rHas _, GrowPrim rVal _) bf _ gids -> case evalDouble expr bf of
-     Left err -> pure (Left err)
-     Right vals -> do
-       mHas <- readIORef rHas
-       mVal <- readIORef rVal
-       let !(Mask _ ws) = bfActive bf
-           !nw = VP.length ws
-           goW !wIdx
-             | wIdx >= nw = pure (Right ())
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     goB !w
-                       | w == 0    = goW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !idx = base + bit
-                               !gid = VP.unsafeIndex gids idx
-                           !h <- VPM.unsafeRead mHas gid
-                           if h == 0
-                             then VPM.unsafeWrite mHas gid 1 >> VPM.unsafeWrite mVal gid (VP.unsafeIndex vals idx)
-                             else pure ()
-                           goB (w .&. (w - 1))
-                 in goB w0
-       goW 0)
-  (\(GrowPrim rHas _, GrowPrim rVal _) k -> do
-     mHas <- readIORef rHas
-     mVal <- readIORef rVal
-     V.generateM k $ \i -> do
-       !h <- VPM.unsafeRead mHas i
-       if h == 0 then pure Nothing else Just <$> VPM.unsafeRead mVal i)
-  (\a b -> case a of Just _ -> a; Nothing -> b)
-  id
+gFirstDouble expr = gFirstPrim (0.0 :: Double) (evalDouble expr)
 
 gFirstInt64 :: Expr s Int64 -> GroupAgg s (Maybe Int64)
 gFirstInt64 expr = gFirstPrim (0 :: Int64) (evalInt64 expr)
@@ -2559,26 +2738,12 @@ gFirstPrim defVal evalFn = GroupAgg
      Right vals -> do
        mHas <- readIORef rHas
        mVal <- readIORef rVal
-       let !(Mask _ ws) = bfActive bf
-           !nw = VP.length ws
-           goW !wIdx
-             | wIdx >= nw = pure (Right ())
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     goB !w
-                       | w == 0    = goW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !idx = base + bit
-                               !gid = VP.unsafeIndex gids idx
-                           !h <- VPM.unsafeRead mHas gid
-                           if h == 0
-                             then VPM.unsafeWrite mHas gid 1 >> VPM.unsafeWrite mVal gid (VP.unsafeIndex vals idx)
-                             else pure ()
-                           goB (w .&. (w - 1))
-                 in goB w0
-       goW 0)
+       forEachActiveGid (bfActive bf) gids $ \ !idx !gid -> do
+         !h <- VPM.unsafeRead mHas gid
+         if h == 0
+           then VPM.unsafeWrite mHas gid 1 >> VPM.unsafeWrite mVal gid (VP.unsafeIndex vals idx)
+           else pure ()
+       pure (Right ()))
   (\(GrowPrim rHas _, GrowPrim rVal _) k -> do
      mHas <- readIORef rHas
      mVal <- readIORef rVal
@@ -2596,27 +2761,12 @@ gFirstText expr = GroupAgg
      Left err -> pure (Left err)
      Right vals -> do
        mv <- readIORef ref
-       let !(Mask _ ws) = bfActive bf
-           !nw = VP.length ws
-           goW !wIdx
-             | wIdx >= nw = pure (Right ())
-             | otherwise  =
-                 let !base = wIdx `shiftL` 6
-                     !w0   = VP.unsafeIndex ws wIdx
-                     goB !w
-                       | w == 0    = goW (wIdx + 1)
-                       | otherwise = do
-                           let !bit = countTrailingZeros w
-                               !idx = base + bit
-                               !gid = VP.unsafeIndex gids idx
-                           cur <- VM.unsafeRead mv gid
-                           case cur of
-                             Just _  -> goB (w .&. (w - 1))
-                             Nothing -> do
-                               VM.unsafeWrite mv gid (Just (V.unsafeIndex vals idx))
-                               goB (w .&. (w - 1))
-                 in goB w0
-       goW 0)
+       forEachActiveGid (bfActive bf) gids $ \ !idx !gid -> do
+         cur <- VM.unsafeRead mv gid
+         case cur of
+           Just _  -> pure ()
+           Nothing -> VM.unsafeWrite mv gid (Just (V.unsafeIndex vals idx))
+       pure (Right ()))
   (\(GrowBoxed ref _) k -> do
      mv <- readIORef ref
      V.generateM k (VM.unsafeRead mv))
@@ -2633,46 +2783,20 @@ gVectorPrim evalFn = GroupAgg
        mv <- readIORef ref
        let chunks = runST $ do
              mCnt <- VPM.replicate numG (0 :: Int)
-             let !(Mask _ ws) = bfActive bf
-                 !nw = VP.length ws
-                 countW !wIdx
-                   | wIdx >= nw = pure ()
-                   | otherwise  =
-                       let !base = wIdx `shiftL` 6
-                           !w0   = VP.unsafeIndex ws wIdx
-                           countB !w
-                             | w == 0    = countW (wIdx + 1)
-                             | otherwise = do
-                                 let !bit = countTrailingZeros w
-                                     !gid = VP.unsafeIndex gids (base + bit)
-                                 !c <- VPM.unsafeRead mCnt gid
-                                 VPM.unsafeWrite mCnt gid (c + 1)
-                                 countB (w .&. (w - 1))
-                       in countB w0
-             countW 0
+             forEachActiveGidST (bfActive bf) gids $ \_ !gid -> do
+               !c <- VPM.unsafeRead mCnt gid
+               VPM.unsafeWrite mCnt gid (c + 1)
              mBufs <- V.generateM numG (\g -> VPM.unsafeNew =<< VPM.unsafeRead mCnt g)
              mPos  <- VPM.replicate numG (0 :: Int)
-             let fillW !wIdx
-                   | wIdx >= nw = V.generateM numG $ \g -> do
-                       !c <- VPM.unsafeRead mCnt g
-                       if c == 0
-                         then pure Nothing
-                         else Just <$> VP.unsafeFreeze (V.unsafeIndex mBufs g)
-                   | otherwise  =
-                       let !base = wIdx `shiftL` 6
-                           !w0   = VP.unsafeIndex ws wIdx
-                           fillB !w
-                             | w == 0    = fillW (wIdx + 1)
-                             | otherwise = do
-                                 let !bit = countTrailingZeros w
-                                     !idx = base + bit
-                                     !gid = VP.unsafeIndex gids idx
-                                 !p <- VPM.unsafeRead mPos gid
-                                 VPM.unsafeWrite (V.unsafeIndex mBufs gid) p (VP.unsafeIndex vals idx)
-                                 VPM.unsafeWrite mPos gid (p + 1)
-                                 fillB (w .&. (w - 1))
-                       in fillB w0
-             fillW 0
+             forEachActiveGidST (bfActive bf) gids $ \ !idx !gid -> do
+               !p <- VPM.unsafeRead mPos gid
+               VPM.unsafeWrite (V.unsafeIndex mBufs gid) p (VP.unsafeIndex vals idx)
+               VPM.unsafeWrite mPos gid (p + 1)
+             V.generateM numG $ \g -> do
+               !c <- VPM.unsafeRead mCnt g
+               if c == 0
+                 then pure Nothing
+                 else Just <$> VP.unsafeFreeze (V.unsafeIndex mBufs g)
            appendAll !g
              | g >= numG = pure (Right ())
              | otherwise = case V.unsafeIndex chunks g of
@@ -2710,46 +2834,20 @@ gVectorText expr = GroupAgg
        mv <- readIORef ref
        let chunks = runST $ do
              mCnt <- VPM.replicate numG (0 :: Int)
-             let !(Mask _ ws) = bfActive bf
-                 !nw = VP.length ws
-                 countW !wIdx
-                   | wIdx >= nw = pure ()
-                   | otherwise  =
-                       let !base = wIdx `shiftL` 6
-                           !w0   = VP.unsafeIndex ws wIdx
-                           countB !w
-                             | w == 0    = countW (wIdx + 1)
-                             | otherwise = do
-                                 let !bit = countTrailingZeros w
-                                     !gid = VP.unsafeIndex gids (base + bit)
-                                 !c <- VPM.unsafeRead mCnt gid
-                                 VPM.unsafeWrite mCnt gid (c + 1)
-                                 countB (w .&. (w - 1))
-                       in countB w0
-             countW 0
+             forEachActiveGidST (bfActive bf) gids $ \_ !gid -> do
+               !c <- VPM.unsafeRead mCnt gid
+               VPM.unsafeWrite mCnt gid (c + 1)
              mBufs <- V.generateM numG (\g -> VM.unsafeNew =<< VPM.unsafeRead mCnt g)
              mPos  <- VPM.replicate numG (0 :: Int)
-             let fillW !wIdx
-                   | wIdx >= nw = V.generateM numG $ \g -> do
-                       !c <- VPM.unsafeRead mCnt g
-                       if c == 0
-                         then pure Nothing
-                         else Just <$> V.unsafeFreeze (V.unsafeIndex mBufs g)
-                   | otherwise  =
-                       let !base = wIdx `shiftL` 6
-                           !w0   = VP.unsafeIndex ws wIdx
-                           fillB !w
-                             | w == 0    = fillW (wIdx + 1)
-                             | otherwise = do
-                                 let !bit = countTrailingZeros w
-                                     !idx = base + bit
-                                     !gid = VP.unsafeIndex gids idx
-                                 !p <- VPM.unsafeRead mPos gid
-                                 VM.unsafeWrite (V.unsafeIndex mBufs gid) p (V.unsafeIndex vals idx)
-                                 VPM.unsafeWrite mPos gid (p + 1)
-                                 fillB (w .&. (w - 1))
-                       in fillB w0
-             fillW 0
+             forEachActiveGidST (bfActive bf) gids $ \ !idx !gid -> do
+               !p <- VPM.unsafeRead mPos gid
+               VM.unsafeWrite (V.unsafeIndex mBufs gid) p (V.unsafeIndex vals idx)
+               VPM.unsafeWrite mPos gid (p + 1)
+             V.generateM numG $ \g -> do
+               !c <- VPM.unsafeRead mCnt g
+               if c == 0
+                 then pure Nothing
+                 else Just <$> V.unsafeFreeze (V.unsafeIndex mBufs g)
            appendAll !g
              | g >= numG = pure (Right ())
              | otherwise = case V.unsafeIndex chunks g of

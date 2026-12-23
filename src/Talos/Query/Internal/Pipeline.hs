@@ -14,6 +14,7 @@ module Talos.Query.Internal.Pipeline
   ( Stage(..)
   , idStage
   , composeStage
+  , GroupIds(..)
   , GroupAgg(..)
   , Sink(..)
   , Query(..)
@@ -34,6 +35,7 @@ import qualified Data.ByteString as BS
 import Data.Kind (Type)
 import qualified Data.Vector as V
 import qualified Data.Vector.Primitive as VP
+import Data.Word (Word8)
 import Talos.Query.Batch (BatchFrame(..))
 import Talos.Query.Config (ColProjection(..), StageMeta(..), StepFlow(..))
 import Talos.Query.Error (QueryError)
@@ -78,16 +80,23 @@ instance Semigroup (Stage s s) where
 instance Monoid (Stage s s) where
   mempty = idStage
 
+-- | Dense per-row group IDs passed to t'GroupAgg' batch updates.
+-- 'GIds8' avoids widening 1-byte 'Word8' keys (@byWord8@, @ColDictText8@) into
+-- 64-bit 'Int' vectors on every batch.
+data GroupIds
+  = GIdsInt !(VP.Vector Int)
+  | GIds8   !(VP.Vector Word8)
+
 -- | Vectorized per-group accumulator maintaining persistent worker-local mutable
--- dense arrays indexed by 0-based group IDs assigned by a persistent @RawKeyDict@.
--- Eliminates per-batch vector allocations and per-batch map merges.
+-- dense arrays indexed by 0-based group IDs assigned by a persistent @RawKeyDict@
+-- or raw 'Word8' keys. Eliminates per-batch vector allocations and per-batch map merges.
 data GroupAgg (s :: [Type]) r = forall mstate gacc. GroupAgg
-  !(IO mstate)                                                                -- ^ allocate worker-local mutable state
-  !(mstate -> Int -> IO ())                                                   -- ^ ensure capacity >= numGroups
-  !(mstate -> BatchFrame -> Int -> VP.Vector Int -> IO (Either QueryError ())) -- ^ in-place batch update
-  !(mstate -> Int -> IO (V.Vector gacc))                                      -- ^ snapshot once at end of slice
-  !(gacc -> gacc -> gacc)                                                     -- ^ associative merge across workers
-  !(gacc -> r)                                                                -- ^ finalize
+  !(IO mstate)                                                          -- ^ allocate worker-local mutable state
+  !(mstate -> Int -> IO ())                                             -- ^ ensure capacity >= numGroups
+  !(mstate -> BatchFrame -> Int -> GroupIds -> IO (Either QueryError ())) -- ^ in-place batch update
+  !(mstate -> Int -> IO (V.Vector gacc))                                -- ^ snapshot once at end of slice
+  !(gacc -> gacc -> gacc)                                               -- ^ associative merge across workers
+  !(gacc -> r)                                                          -- ^ finalize
 
 instance Functor (GroupAgg s) where
   {-# INLINE fmap #-}
