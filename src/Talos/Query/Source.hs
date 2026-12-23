@@ -1,24 +1,9 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | Unified typed data 'Source's and single-entry execution ('run' / 'runWith' /
--- 'runM' / 'runWithM').
---
--- Write a 'Query' ONCE — then point 'run' (or 'runWith' with a tuned 'RunConfig')
--- at whichever 'Source' you have:
---
--- * @csvBytes raw@ / @csvBytesWith opts raw@ (in-memory CSV)
--- * @csvPar raw@ / @csvParWith opts raw@ (multi-core parallel CSV across @+RTS -N@)
--- * @csvFile path@ / @csvFileWith opts path@ (constant-memory file streaming)
--- * @ndjsonBytes raw@ (in-memory NDJSON)
--- * @ndjsonFile path@ (constant-memory NDJSON file streaming)
--- * @memSource batches@ (in-memory columnar batches)
---
--- == Tuning Execution via 'RunConfig'
---
--- @
--- let cfg = defaultRunConfig { rcBatchSize = 8192, rcMaxThreads = Just 8 }
--- res <- runWith cfg (csvPar bigCsv) corridorReport
--- @
+-- | Unified format-tagged data 'Source' constructors and execution entry
+-- points ('run', 'runWith', 'runM', 'runWithM', 'runMem') across in-memory
+-- CSV, parallel CSV, streaming CSV\/NDJSON files, in-memory NDJSON, parallel
+-- NDJSON, and in-memory columnar batches.
 module Talos.Query.Source
   ( -- * Typed streaming sources
     Source(..)
@@ -29,8 +14,12 @@ module Talos.Query.Source
   , csvFile
   , csvFileWith
   , ndjsonBytes
+  , ndjsonPar
   , ndjsonFile
   , memSource
+    -- * CSV dialect options (re-exported from "Data.Talos.Csv.Options")
+  , COpts.CsvOptions(..)
+  , COpts.defaultCsvOptions
     -- * Execution configuration (re-exported from "Talos.Query.Config")
   , RunConfig(..)
   , defaultRunConfig
@@ -42,6 +31,7 @@ module Talos.Query.Source
   , runMem
   ) where
 
+import Control.Monad.Catch (MonadMask)
 import Control.Monad.IO.Class (MonadIO)
 import qualified Data.ByteString as BS
 import qualified Data.Talos.Csv.Options as COpts
@@ -53,79 +43,209 @@ import Talos.Query.Exec.Csv
   , runCsvWithConfig
   )
 import Talos.Query.Exec.Ndjson
-  ( runNdjsonFileWithConfig, runNdjsonFileWithConfigM, runNdjsonWithConfig )
+  ( runNdjsonFileWithConfig, runNdjsonFileWithConfigM, runNdjsonParWithConfig
+  , runNdjsonWithConfig
+  )
 import Talos.Query.Pipeline (Query, QueryM, runBatches, runBatchesM)
+
+-- $setup
+-- >>> :set -XDataKinds -XOverloadedLabels -XOverloadedStrings -XTypeApplications -XTypeOperators
+-- >>> import qualified Data.ByteString as BS
+-- >>> import Data.IORef (modifyIORef', newIORef, readIORef)
+-- >>> import Data.Text (Text)
+-- >>> import qualified Data.Vector.Primitive as VP
+-- >>> import Talos.Query.Batch (BatchFrame(..), ColData(..), memBatch)
+-- >>> import Talos.Query.Mask (maskCount)
+-- >>> import Talos.Query.Pipeline ((≫), count, from, sumOf, tapBatchM)
+-- >>> import Talos.Query.Schema (type (:::))
+-- >>> import Talos.Query.Source
+-- >>> type Sample = '["x" ::: Double]
 
 -- | A format-tagged data source for unified execution via 'run' or 'runWith'.
 data Source
   = CsvBytes    !COpts.CsvOptions !BS.ByteString
+    -- ^ In-memory CSV executed on a single core.
   | CsvPar      !COpts.CsvOptions !BS.ByteString
+    -- ^ In-memory CSV executed in parallel across GHC capabilities (@+RTS -N@).
   | CsvFile     !COpts.CsvOptions !FilePath
+    -- ^ Bounded-memory streaming CSV file source.
   | NdjsonBytes !BS.ByteString
+    -- ^ In-memory NDJSON source executed on a single core.
+  | NdjsonPar   !BS.ByteString
+    -- ^ In-memory NDJSON source executed in parallel across GHC capabilities (@+RTS -N@).
   | NdjsonFile  !FilePath
+    -- ^ Bounded-memory streaming NDJSON file source.
   | MemSource   ![BatchFrame]
+    -- ^ Pre-built in-memory columnar t'BatchFrame's.
 
+instance Show Source where
+  showsPrec d src = showParen (d > 10) $ case src of
+    CsvBytes _ bs  -> showString "CsvBytes (<" . shows (BS.length bs) . showString " bytes>)"
+    CsvPar _ bs    -> showString "CsvPar (<" . shows (BS.length bs) . showString " bytes>)"
+    CsvFile _ fp   -> showString "CsvFile " . showsPrec 11 fp
+    NdjsonBytes bs -> showString "NdjsonBytes (<" . shows (BS.length bs) . showString " bytes>)"
+    NdjsonPar bs   -> showString "NdjsonPar (<" . shows (BS.length bs) . showString " bytes>)"
+    NdjsonFile fp  -> showString "NdjsonFile " . showsPrec 11 fp
+    MemSource bfs  -> showString "MemSource (<" . shows (length bfs) . showString " batches>)"
+
+-- | Construct a single-core in-memory CSV 'Source' with 'COpts.defaultCsvOptions'.
 {-# INLINE csvBytes #-}
 csvBytes :: BS.ByteString -> Source
 csvBytes = CsvBytes COpts.defaultCsvOptions
 
+-- | Construct a single-core in-memory CSV 'Source' with explicit 'COpts.CsvOptions'.
 {-# INLINE csvBytesWith #-}
-csvBytesWith :: COpts.CsvOptions -> BS.ByteString -> Source
+csvBytesWith
+  :: COpts.CsvOptions -- ^ @opts@ — CSV dialect options
+  -> BS.ByteString    -- ^ @bs@ — raw CSV bytes
+  -> Source
 csvBytesWith = CsvBytes
 
+-- | Construct a multi-core parallel in-memory CSV 'Source' with 'COpts.defaultCsvOptions'.
 {-# INLINE csvPar #-}
 csvPar :: BS.ByteString -> Source
 csvPar = CsvPar COpts.defaultCsvOptions
 
+-- | Construct a multi-core parallel in-memory CSV 'Source' with explicit 'COpts.CsvOptions'.
 {-# INLINE csvParWith #-}
-csvParWith :: COpts.CsvOptions -> BS.ByteString -> Source
+csvParWith
+  :: COpts.CsvOptions -- ^ @opts@ — CSV dialect options
+  -> BS.ByteString    -- ^ @bs@ — raw CSV bytes
+  -> Source
 csvParWith = CsvPar
 
+-- | Construct a bounded-memory streaming CSV file 'Source' with 'COpts.defaultCsvOptions'.
 {-# INLINE csvFile #-}
 csvFile :: FilePath -> Source
 csvFile = CsvFile COpts.defaultCsvOptions
 
+-- | Construct a bounded-memory streaming CSV file 'Source' with explicit 'COpts.CsvOptions'.
 {-# INLINE csvFileWith #-}
-csvFileWith :: COpts.CsvOptions -> FilePath -> Source
+csvFileWith
+  :: COpts.CsvOptions -- ^ @opts@ — CSV dialect options
+  -> FilePath         -- ^ @path@ — path to the CSV file
+  -> Source
 csvFileWith = CsvFile
 
+-- | Construct a single-core in-memory NDJSON 'Source'.
 {-# INLINE ndjsonBytes #-}
 ndjsonBytes :: BS.ByteString -> Source
 ndjsonBytes = NdjsonBytes
 
+-- | Construct a multi-core parallel in-memory NDJSON 'Source'.
+{-# INLINE ndjsonPar #-}
+ndjsonPar :: BS.ByteString -> Source
+ndjsonPar = NdjsonPar
+
+-- | Construct a bounded-memory streaming NDJSON file 'Source'.
 {-# INLINE ndjsonFile #-}
 ndjsonFile :: FilePath -> Source
 ndjsonFile = NdjsonFile
 
+-- | Construct an in-memory columnar 'Source' from pre-built t'BatchFrame's.
 {-# INLINE memSource #-}
 memSource :: [BatchFrame] -> Source
 memSource = MemSource
 
--- | Execute any pure 'Query' against any typed 'Source' using 'defaultRunConfig'
--- (inlined away at compile time for zero overhead).
+-- | Execute @q@ against @src@ using 'defaultRunConfig'.
+--
+-- __Preconditions:__
+--
+-- * For 'CsvFile' and 'NdjsonFile' sources, the referenced path exists and is readable.
+-- * For 'MemSource', every column vector @col@ in each @bf@ satisfies
+--   \(\mathrm{length}(\mathrm{col}) \ge \mathrm{bfLen}\;\mathrm{bf}\).
+--
+-- __Throws:__ 'System.IO.Error.IOError' if opening or reading a file-backed @src@ fails.
+--
+-- >>> run (csvBytes ("x\n1.5\n2.5\n" :: BS.ByteString)) (from @Sample ≫ sumOf #x)
+-- Right 4.0
+-- >>> run (ndjsonBytes ("{\"x\":1.5}\n{\"x\":2.5}\n" :: BS.ByteString)) (from @Sample ≫ sumOf #x)
+-- Right 4.0
 {-# INLINE run #-}
-run :: Source -> Query s r -> IO (Either QueryError r)
+run
+  :: Source    -- ^ @src@ — input data source
+  -> Query s r -- ^ @q@ — query to execute
+  -> IO (Either QueryError r)
 run = runWith defaultRunConfig
 
--- | Execute any pure 'Query' against any typed 'Source' with explicit 'RunConfig'.
+-- | Execute @q@ against @src@ with explicit execution configuration @cfg@.
+--
+-- __Preconditions:__
+--
+-- * For 'CsvFile' and 'NdjsonFile' sources, the referenced path exists and is readable.
+-- * For 'MemSource', every column vector @col@ in each @bf@ satisfies
+--   \(\mathrm{length}(\mathrm{col}) \ge \mathrm{bfLen}\;\mathrm{bf}\).
+--
+-- __Throws:__ 'System.IO.Error.IOError' if opening or reading a file-backed @src@ fails.
+--
+-- >>> let cfg = defaultRunConfig { rcBatchSize = 128 }
+-- >>> runWith cfg (csvPar ("x\n10.0\n20.0\n" :: BS.ByteString)) (from @Sample ≫ sumOf #x)
+-- Right 30.0
 {-# INLINE runWith #-}
-runWith :: RunConfig -> Source -> Query s r -> IO (Either QueryError r)
+runWith
+  :: RunConfig -- ^ @cfg@ — execution tuning parameters
+  -> Source    -- ^ @src@ — input data source
+  -> Query s r -- ^ @q@ — query to execute
+  -> IO (Either QueryError r)
 runWith cfg src q = case src of
   CsvBytes opts bs -> pure (runCsvWithConfig cfg opts q bs)
   CsvPar   opts bs -> runCsvParallelWithConfig cfg opts q bs
   CsvFile  opts fp -> runCsvFileWithConfig cfg opts q fp
   NdjsonBytes   bs -> pure (runNdjsonWithConfig cfg q bs)
+  NdjsonPar     bs -> runNdjsonParWithConfig cfg q bs
   NdjsonFile    fp -> runNdjsonFileWithConfig cfg q fp
   MemSource     bs -> pure (runBatches q bs)
 
--- | Execute any batch-effectful 'QueryM' using 'defaultRunConfig'.
+-- | Execute a batch-effectful @qm@ against @src@ using 'defaultRunConfig'.
+-- 'CsvPar' and 'NdjsonPar' sources execute sequentially in batch order under
+-- 'runM' to preserve deterministic monadic effect ordering.
+--
+-- __Preconditions:__
+--
+-- * For 'CsvFile' and 'NdjsonFile' sources, the referenced path exists and is readable.
+-- * For 'MemSource', every column vector @col@ in each @bf@ satisfies
+--   \(\mathrm{length}(\mathrm{col}) \ge \mathrm{bfLen}\;\mathrm{bf}\).
+--
+-- __Throws:__ 'System.IO.Error.IOError' if opening or reading a file-backed @src@ fails,
+-- or any exception raised by user monadic actions in @qm@. File handles are closed
+-- on exception via 'Control.Monad.Catch.bracket'.
+--
+-- >>> :{
+-- do ref <- newIORef (0 :: Int)
+--    res <- runM (csvBytes ("x\n1.0\n2.0\n" :: BS.ByteString))
+--             (from @Sample ≫ tapBatchM (\bf -> modifyIORef' ref (+ maskCount (bfActive bf))) ≫ count)
+--    seen <- readIORef ref
+--    pure (res, seen)
+-- :}
+-- (Right 2,2)
 {-# INLINE runM #-}
-runM :: MonadIO m => Source -> QueryM m s r -> m (Either QueryError r)
+runM
+  :: (MonadIO m, MonadMask m)
+  => Source       -- ^ @src@ — input data source
+  -> QueryM m s r -- ^ @qm@ — monadic query to execute
+  -> m (Either QueryError r)
 runM = runWithM defaultRunConfig
 
--- | Execute any batch-effectful 'QueryM' with explicit 'RunConfig'.
+-- | Execute a batch-effectful @qm@ against @src@ with explicit configuration @cfg@.
+-- 'CsvPar' and 'NdjsonPar' sources execute sequentially in batch order under
+-- 'runWithM' to preserve deterministic monadic effect ordering.
+--
+-- __Preconditions:__
+--
+-- * For 'CsvFile' and 'NdjsonFile' sources, the referenced path exists and is readable.
+-- * For 'MemSource', every column vector @col@ in each @bf@ satisfies
+--   \(\mathrm{length}(\mathrm{col}) \ge \mathrm{bfLen}\;\mathrm{bf}\).
+--
+-- __Throws:__ 'System.IO.Error.IOError' if opening or reading a file-backed @src@ fails,
+-- or any exception raised by user monadic actions in @qm@. File handles are closed
+-- on exception via 'Control.Monad.Catch.bracket'.
 {-# INLINE runWithM #-}
-runWithM :: MonadIO m => RunConfig -> Source -> QueryM m s r -> m (Either QueryError r)
+runWithM
+  :: (MonadIO m, MonadMask m)
+  => RunConfig    -- ^ @cfg@ — execution tuning parameters
+  -> Source       -- ^ @src@ — input data source
+  -> QueryM m s r -- ^ @qm@ — monadic query to execute
+  -> m (Either QueryError r)
 runWithM cfg src qm =
   let !batchSz = max 64 (rcBatchSize cfg)
   in case src of
@@ -139,10 +259,24 @@ runWithM cfg src qm =
     NdjsonBytes bs  -> case ndjsonToBatches batchSz bs of
       Left err      -> pure (Left err)
       Right batches -> runBatchesM qm batches
+    NdjsonPar bs    -> case ndjsonToBatches batchSz bs of
+      Left err      -> pure (Left err)
+      Right batches -> runBatchesM qm batches
     NdjsonFile fp   -> runNdjsonFileWithConfigM cfg qm fp
     MemSource  bs   -> runBatchesM qm bs
 
--- | Pure execution alias for in-memory 'BatchFrame's.
+-- | Pure execution helper over in-memory t'BatchFrame's.
+--
+-- __Preconditions:__
+--
+-- * Every column vector @col@ in each @bf@ of @batches@ satisfies
+--   \(\mathrm{length}(\mathrm{col}) \ge \mathrm{bfLen}\;\mathrm{bf}\).
+--
+-- >>> runMem (from @Sample ≫ sumOf #x) [memBatch 3 [("x", ColDouble (VP.fromList [1.0, 2.0, 3.0]))]]
+-- Right 6.0
 {-# INLINE runMem #-}
-runMem :: Query s r -> [BatchFrame] -> Either QueryError r
+runMem
+  :: Query s r    -- ^ @q@ — query to execute
+  -> [BatchFrame] -- ^ @batches@ — input columnar batch frames
+  -> Either QueryError r
 runMem = runBatches

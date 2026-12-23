@@ -18,9 +18,11 @@ import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as LBS
 import qualified Data.Csv as Cassava
 import qualified Data.Csv.Streaming as CassavaS
+import qualified Data.HashMap.Strict as HM
 import Data.IORef (newIORef, readIORef)
 import qualified Data.Map.Strict as M
 import qualified Data.Vector as V
+import qualified Data.Vector.Primitive as VP
 import GHC.Clock (getMonotonicTimeNSec)
 import System.Exit (exitFailure)
 import Talos.Query.Prelude
@@ -40,6 +42,30 @@ type InstrumentSchema =
    , "sector" ::: Text
    , "beta"   ::: Double
    ]
+
+type CompactEventSchema =
+  '[ "tag"   ::: Word8
+   , "flags" ::: Word32
+   , "val"   ::: Double
+   ]
+
+mkCompactBatches :: Int -> [BatchFrame]
+mkCompactBatches nRows = go 0
+  where
+    step = defaultBatchSize
+    go !off
+      | off >= nRows = []
+      | otherwise =
+          let !len = min step (nRows - off)
+              !tags  = VP.generate len (\i -> fromIntegral (((off + i) * 13) `mod` 16) :: Word8)
+              !flags = VP.generate len (\i -> fromIntegral (((off + i) * 37) `mod` 1024) :: Word32)
+              !vals  = VP.generate len (\i -> fromIntegral (100 + ((off + i) * 17) `mod` 900) / 10.0)
+              !cols  = HM.fromList
+                [ ("tag",   ColWord8  tags)
+                , ("flags", ColWord32 flags)
+                , ("val",   ColDouble vals)
+                ]
+          in mkBatchFrame len (MemBatchSource ["tag", "flags", "val"] cols) : go (off + len)
 
 -- | Idiomatic cassava boilerplate needed to run the exact same queries:
 data CassavaTrade = CassavaTrade
@@ -231,6 +257,21 @@ main = do
           ≫ #rm20 ≔ #price ⨟ rollingMean 20
           ≫ (mean #ewma &&& maxOf #rm20)
 
+      qLookbehind =
+        from @TradeSchema
+          ≫ #trend ≔ #price ⨟ diff ⨟ rollingMean 20
+          ≫ (mean #trend &&& maxOf #trend)
+
+      qWord8Simd =
+        from @CompactEventSchema
+          ≫ keep (#tag .< 8 ∧ #flags .>= 256)
+          ≫ byWord8 #tag (count &&& mean #val)
+
+      qCountWord8 =
+        from @CompactEventSchema
+          ≫ keep (#flags .>= 256)
+          ≫ countByWord8 #tag
+
   -- Verify sequential == parallel == cassava exact agreement first!
   let !lbs80k  = LBS.fromStrict csv80k
       !lbs320k = LBS.fromStrict csv320k
@@ -275,6 +316,14 @@ main = do
   _ <- bench "2p. Parallel APL Multi-Mask Pivot KPIs (4 masks)"       len320k 5 csv320k (\x -> mustRight "p2" =<< run (csvPar x) qAplMasks)
   _ <- bench "3p. Parallel Raw-Byte Hash GROUP BY + VWAP + rate"      len320k 5 csv320k (\x -> mustRight "p3" =<< run (csvPar x) qGroupVwap)
   _ <- bench "4p. Parallel Hash Join + GROUP BY sector"               len320k 5 csv320k (\x -> mustRight "p4" =<< run (csvPar x) qJoinGroup)
+  _ <- bench "5p. ParallelLookbehind (diff ⨟ rollingMean 20)"         len320k 5 csv320k (\x -> mustRight "p5" =<< run (csvPar x) qLookbehind)
+
+  let !nCompact   = 1000000 :: Int
+      !compactBfs = mkCompactBatches nCompact
+      !compactBytes = nCompact * (1 + 4 + 8)
+  putStrLn "\n=== 128-bit SIMD Word8/Word32 & Dense 256-Slot byWord8 (1M rows in-memory) ==="
+  _ <- bench "W1. Word8X16# + Word32X4# SIMD filter + byWord8 mean"   compactBytes 10 compactBfs (mustRight "w1" . runMem qWord8Simd)
+  _ <- bench "W2. Word32X4# SIMD filter + dense countByWord8"         compactBytes 10 compactBfs (mustRight "w2" . runMem qCountWord8)
 
   putStrLn "\n=== Unified NDJSON Engine (exact same Query over talos JSON, 40k docs) ==="
   _ <- bench "N1. NDJSON Selective Pushdown (IEX & qty>=8000)"        lenNdj 5 ndj40k (mustRight "n1" . runNdjson qSelective)

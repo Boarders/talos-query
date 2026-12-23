@@ -9,3 +9,6 @@ dist-*/
 *.hp
 *.eventlog
 .DS_Store
+.#*
+\#*\#
+*~

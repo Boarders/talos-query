@@ -5,7 +5,7 @@ allow-newer: *
 packages:
   .
   ../talos-csv
-  ../json_simd
 
 package hashable
   ghc-options: -package ghc-bignum
+  haddock-options: --optghc=-package --optghc=ghc-bignum

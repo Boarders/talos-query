@@ -1,18 +1,11 @@
--- | Execution configuration ('RunConfig') and pipeline metadata types
--- ('Parallelism', 'ColProjection', 'StageMeta', 'StepFlow') for @talos-query@.
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
+
+-- | Execution configuration — t'RunConfig' — and static pipeline metadata types
+-- ('Parallelism', 'ColProjection', t'StageMeta', 'StepFlow').
 --
--- 'defaultRunConfig' is marked @INLINE@ so GHC constant-folds all fields away
--- in the default 'Talos.Query.Source.run', 'Talos.Query.Exec.Csv.runCsv', and
--- 'Talos.Query.Exec.Csv.runCsvPar' paths with zero runtime overhead.
---
--- @
--- let cfg = defaultRunConfig
---       { rcBatchSize      = 8192            -- larger batches for narrow numeric tables
---       , rcMaxThreads     = Just 8          -- cap cores in a multi-tenant server
---       , rcFileChunkBytes = 4 * 1024 * 1024 -- 4 MiB IO chunks for NVMe storage
---       }
--- runWith cfg (csvPar bigCsv) myQuery
--- @
+-- 'defaultRunConfig' is marked @INLINE@ so GHC constant-folds default field
+-- accesses in the standard execution paths.
 module Talos.Query.Config
   ( -- * Execution configuration
     RunConfig(..)
@@ -25,30 +18,57 @@ module Talos.Query.Config
   , StepFlow(..)
   ) where
 
+import Control.DeepSeq (NFData)
 import qualified Data.Text as T
+import GHC.Generics (Generic)
+
+-- $setup
+-- >>> :set -XOverloadedStrings
+-- >>> import Talos.Query.Config
 
 -- | Execution tuning parameters for 'Talos.Query.Source.runWith' and
 -- 'Talos.Query.Source.runWithM'.
+--
+-- Invariants (enforced by runtime clamping):
+--
+-- * \(\mathrm{rcBatchSize}\) is clamped to \(\max(64, \mathrm{rcBatchSize})\) (\(\ge 64\)).
+-- * \(\mathrm{rcMaxThreads} = \mathrm{Just}\;k\) is clamped to \(\max(1, k)\) (\(\ge 1\)).
+-- * \(\mathrm{rcFileChunkBytes}\) is clamped to \(\max(65536, \mathrm{rcFileChunkBytes})\) (\(\ge 65536\)).
+-- * \(\mathrm{rcMinParallelBytes}\) is clamped to \(\max(1, \mathrm{rcMinParallelBytes})\) (\(\ge 1\); non-positive values behave as \(1\)).
+-- * \(\mathrm{rcMinFastPathBytes}\) acts as a lower-bound byte threshold (\(\ge 0\); non-positive values enable the projected scanner for all inputs).
 data RunConfig = RunConfig
   { rcBatchSize         :: !Int
-    -- ^ Rows per vectorized batch (default: @4096@, 512-byte bitmask).
+    -- ^ Rows per vectorized batch (default: @4096@, 512-byte bitmask;
+    -- clamped to \(\ge 64\)).
   , rcMaxThreads        :: !(Maybe Int)
-    -- ^ Optional cap on worker threads for 'Talos.Query.Source.csvPar'
-    -- (default: @Nothing@, using all GHC capabilities via @+RTS -N@).
+    -- ^ Optional cap on worker threads for 'Talos.Query.Source.csvPar' and
+    -- 'Talos.Query.Source.ndjsonPar' (default: 'Nothing', using all GHC
+    -- capabilities via @+RTS -N@; @Just k@ is clamped to \(\ge 1\)).
   , rcMinParallelBytes  :: !Int
-    -- ^ Minimum slice size in bytes per parallel worker (default: @524288@ = 512 KiB).
+    -- ^ Minimum slice size in bytes per parallel worker (default: @524288@ = 512 KiB;
+    -- clamped to \(\ge 1\)).
   , rcFileChunkBytes    :: !Int
     -- ^ Bounded-memory IO read chunk size in bytes for 'Talos.Query.Source.csvFile'
-    -- and 'Talos.Query.Source.ndjsonFile' (default: @1048576@ = 1 MiB).
+    -- and 'Talos.Query.Source.ndjsonFile' (default: @1048576@ = 1 MiB;
+    -- clamped to \(\ge 65536\)).
   , rcProjectedFastPath :: !Bool
-    -- ^ Enable the zero-copy projected 128-bit SIMD CSV scanner on quote-free
-    -- inputs when the query's required columns are statically known (default: @True@).
+    -- ^ Enable the projected 128-bit SIMD CSV scanner (supports quote-free and
+    -- quoted CSV inputs) when the query's required columns are statically known
+    -- (default: 'True').
   , rcMinFastPathBytes  :: !Int
     -- ^ Minimum CSV input size in bytes to activate the projected scanner
-    -- (default: @4096@).
-  } deriving (Show, Eq)
+    -- (default: @4096@; values \(\le 0\) activate on any input size).
+  } deriving stock (Show, Eq, Generic)
 
--- | Default execution configuration tuned for L1\/L2 cache residency and multi-core CPUs.
+instance NFData RunConfig
+
+-- | Default execution configuration (@4096@-row batches, @512 KiB@ minimum
+-- parallel slice, @1 MiB@ file chunks, projected SIMD scanner enabled).
+--
+-- >>> rcBatchSize defaultRunConfig
+-- 4096
+-- >>> rcFileChunkBytes defaultRunConfig
+-- 1048576
 {-# INLINE defaultRunConfig #-}
 defaultRunConfig :: RunConfig
 defaultRunConfig = RunConfig
@@ -60,28 +80,46 @@ defaultRunConfig = RunConfig
   , rcMinFastPathBytes  = 4096
   }
 
--- | Whether a streaming stage can safely execute across independent parallel
--- partitions:
+-- | Parallel execution classification of a streaming stage.
 --
--- * 'ParallelSafe': stateless and row-count preserving (safe anywhere in parallel).
--- * 'ParallelFilter': stateless filter that may drop rows (safe in parallel, but
---   cannot precede a 'ParallelLookbehind' scan without falling back to 'SequentialOnly').
--- * 'ParallelLookbehind' @k@: bounded lookbehind of @k@ preceding rows (runs in
---   parallel by warming up each worker slice's state on the @k@ rows before it).
--- * 'ParallelLookbehindFiltered' @k@: bounded lookbehind @k@ followed by a filter.
--- * 'SequentialOnly': unbounded cross-row state requiring single-core execution.
+-- * 'ParallelSafe': stateless and row-count preserving.
+-- * 'ParallelFilter': stateless filter that may drop rows (safe in parallel,
+--   but composing before a 'ParallelLookbehind' degrades to 'SequentialOnly').
+-- * 'ParallelLookbehind' @k@: bounded lookbehind of \(k \ge 0\) preceding rows
+--   (parallelized by warming up each slice's state on the preceding \(k\) rows).
+-- * 'ParallelLookbehindFiltered' @k@: bounded lookbehind \(k \ge 0\) followed
+--   by a filter.
+-- * 'SequentialOnly': unbounded cross-row state requiring sequential execution.
+--
+-- Invariants:
+--
+-- * Lookbehind arguments satisfy \(k \ge 0\).
+-- * Under 'Semigroup' composition, lookbehinds add
+--   (\(\mathrm{ParallelLookbehind}\;k_1 \diamond \mathrm{ParallelLookbehind}\;k_2 = \mathrm{ParallelLookbehind}\;(k_1 + k_2)\)),
+--   while any filter preceding a lookbehind degrades to 'SequentialOnly'.
 data Parallelism
   = ParallelSafe
   | ParallelFilter
   | ParallelLookbehind !Int
   | ParallelLookbehindFiltered !Int
   | SequentialOnly
-  deriving (Show, Eq)
+  deriving stock (Show, Eq, Generic)
 
--- | Extract the lookbehind row count required for parallel slice warmup, or
--- 'Nothing' if the stage is 'SequentialOnly'.
+instance NFData Parallelism
+
+-- | Extract the lookbehind row count \(k \ge 0\) required for parallel slice
+-- warmup, or 'Nothing' if @p@ is 'SequentialOnly'.
+--
+-- >>> parallelismLookbehind ParallelSafe
+-- Just 0
+-- >>> parallelismLookbehind (ParallelLookbehind 1 <> ParallelLookbehind 2)
+-- Just 3
+-- >>> parallelismLookbehind (ParallelFilter <> ParallelLookbehind 1)
+-- Nothing
 {-# INLINE parallelismLookbehind #-}
-parallelismLookbehind :: Parallelism -> Maybe Int
+parallelismLookbehind
+  :: Parallelism -- ^ @p@ — stage parallelism classification
+  -> Maybe Int
 parallelismLookbehind ParallelSafe                   = Just 0
 parallelismLookbehind ParallelFilter                 = Just 0
 parallelismLookbehind (ParallelLookbehind k)         = Just k
@@ -111,10 +149,17 @@ instance Monoid Parallelism where
 -- | Static column-projection requirement of a stage, sink, or query.
 -- When 'NeedCols' is known, the CSV backend can activate its projected SIMD
 -- scanner and skip all unreferenced columns.
+--
+-- >>> NeedCols ["price"] <> NeedCols ["qty"]
+-- NeedCols ["price","qty"]
+-- >>> NeedCols ["price"] <> NeedAllCols
+-- NeedAllCols
 data ColProjection
   = NeedCols ![T.Text]
   | NeedAllCols
-  deriving (Show, Eq)
+  deriving stock (Show, Eq, Generic)
+
+instance NFData ColProjection
 
 instance Semigroup ColProjection where
   {-# INLINE (<>) #-}
@@ -127,9 +172,11 @@ instance Monoid ColProjection where
 
 -- | Static execution metadata tracked on each 'Talos.Query.Pipeline.Stage'.
 data StageMeta = StageMeta
-  { smParallel :: !Parallelism
-  , smCols     :: !ColProjection
-  } deriving (Show, Eq)
+  { smParallel :: !Parallelism   -- ^ Parallelism classification of the stage.
+  , smCols     :: !ColProjection -- ^ Static set of input columns referenced by the stage.
+  } deriving stock (Show, Eq, Generic)
+
+instance NFData StageMeta
 
 instance Semigroup StageMeta where
   {-# INLINE (<>) #-}
@@ -140,10 +187,15 @@ instance Monoid StageMeta where
   mempty = StageMeta mempty mempty
 
 -- | Batch-level continuation signal returned by stage step functions.
+--
+-- >>> Continue <> Stop
+-- Stop
 data StepFlow
   = Continue
   | Stop
-  deriving (Show, Eq)
+  deriving stock (Show, Eq, Generic)
+
+instance NFData StepFlow
 
 instance Semigroup StepFlow where
   {-# INLINE (<>) #-}
