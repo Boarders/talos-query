@@ -1,5 +1,9 @@
 # talos-query
 
+[![CI](https://github.com/Boarders/talos-query/actions/workflows/ci.yml/badge.svg)](https://github.com/Boarders/talos-query/actions/workflows/ci.yml)
+[![Hackage](https://img.shields.io/hackage/v/talos-query.svg)](https://hackage.haskell.org/package/talos-query)
+[![License: 0BSD](https://img.shields.io/badge/license-0BSD-blue.svg)](LICENSE)
+
 A format-extensible, vectorized streaming query engine unifying [`talos-csv`](https://github.com/boarders/talos-csv) (CSV/DSV) and [`talos`](https://github.com/boarders/talos) (NDJSON/JSON).
 
 - **Source-independent execution**: write a query once and run it:

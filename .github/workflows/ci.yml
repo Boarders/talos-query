@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.os }} / GHC ${{ matrix.ghc }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-15 ]
+        ghc: [ "10.0.0.20261210" ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Haskell (GHC & Cabal)
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: latest
+          ghcup-release-channel: https://raw.githubusercontent.com/haskell/ghcup-metadata/master/ghcup-prereleases-0.0.9.yaml
+
+      - name: Cache Cabal store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cabal/store
+            ~/.local/state/cabal/store
+          key: cabal-${{ runner.os }}-ghc-${{ matrix.ghc }}-${{ hashFiles('cabal.project', 'talos-query.cabal') }}
+          restore-keys: |
+            cabal-${{ runner.os }}-ghc-${{ matrix.ghc }}-
+
+      - name: Update Hackage index
+        run: cabal update
+
+      - name: Build & test
+        run: |
+          cabal test all -w ghc --test-show-details=direct
+          cabal run -f build-examples exe:talos-query-examples -w ghc
+          cabal build bench:talos-query-bench bench:talos-query-bluesky-bench -w ghc
+
+      - name: Build with DWARF debug info (-g2)
+        run: |
+          cabal build lib:talos-query -w ghc --ghc-options="-g2" --builddir=dist-g2
+
+      - name: Cabal check, Haddock & sdist unpack verification
+        run: |
+          cabal check
+          cabal haddock lib:talos-query -w ghc
+          rm -rf dist-newstyle/sdist
+          cabal sdist all
+          rm -rf /tmp/sdist-verify && mkdir -p /tmp/sdist-verify
+          for tb in dist-newstyle/sdist/*.tar.gz; do
+            tar -xzf "$tb" -C /tmp/sdist-verify
+          done
+          printf "packages:\n  */*.cabal\n\nallow-newer: *\n\npackage hashable\n  ghc-options: -package ghc-bignum\n" > /tmp/sdist-verify/cabal.project
+          (cd /tmp/sdist-verify && cabal build all -w ghc)

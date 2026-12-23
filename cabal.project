@@ -4,7 +4,6 @@ allow-newer: *
 
 packages:
   .
-  ../talos-csv
 
 package hashable
   ghc-options: -package ghc-bignum

@@ -1,27 +1,52 @@
 cabal-version: 3.4
 name:          talos-query
 version:       0.1.0.0
-synopsis:      Vectorized bitmask streaming query engine for CSV & NDJSON
+synopsis:      Format-extensible, vectorized streaming query engine for CSV & NDJSON
 description:
-  A vectorized (4,096-row columnar batch) bitmask streaming query engine
-  unifying @talos-csv@ (CSV\/DSV) and @talos@ (NDJSON\/JSON).
+  A format-extensible, vectorized streaming query engine unifying @talos-csv@
+  (CSV\/DSV) and @talos@ (NDJSON\/JSON), built on @talos-simd@ (GHC 10 native
+  128-bit SIMD primops).
 
-  Provides left-to-right diagrammatic pipelines (@≫@ \/ @|>@), product
-  fan-out (@&&&@), subobject restriction (@↓@ \/ @on@, @split@, @branch@),
-  conditional optic setters (@%~@ \/ @over@, @.~@ \/ @set@, @omit@, @amend@,
-  @emitCsvAll@), gradually typed schema-checked @OverloadedLabels@ (with
-  optional @OverloadedRecordDot@ via @RowProxy@ and nested JSON paths
-  @(.:)@ \/ @zoom@), packed bitmask operations (@Mask@, compress, indicator
-  arithmetic, segmented scans), fused Mealy-machine stateful scans
-  (@⨟@ \/ @|>>@ with @ParallelLookbehind@ multi-core warmup), GHC 10
-  128-bit SIMD @Word8X16#@\/@Word32X4#@ comparisons and dense 256-slot
-  @byWord8@ grouping, schema-typed O(1) hash joins (@⋈@, @⟕@), and raw-byte
-  @GROUP BY@ aggregation.
+  == QuickStart
+
+  @
+  {-# LANGUAGE DataKinds, OverloadedLabels, OverloadedStrings, TypeApplications, TypeOperators #-}
+
+  import Talos.Query.Prelude
+
+  type CorridorLog =
+    '[ "hallway"     ::: Text
+     , "interior_ft" ::: Double
+     , "exterior_ft" ::: Double
+     , "temp_c"      ::: Double
+     ]
+
+  anomalyReport :: Query CorridorLog (Map Text ((Int, Maybe Double), (Int, Maybe Double)))
+  anomalyReport =
+    from \@CorridorLog
+      ≫ #delta_ft   ≔ #interior_ft - #exterior_ft
+      ≫ #impossible ≔ #delta_ft .> 0.025
+      ≫ by #hallway (split #impossible (count &&& mean #temp_c))
+
+  main :: IO ()
+  main = do
+    r1 <- run (csvBytes    rawCsv)  anomalyReport
+    r2 <- run (csvPar      bigCsv)  anomalyReport
+    r3 <- run (csvFile     "h.csv") anomalyReport
+    r4 <- run (ndjsonBytes rawJson) anomalyReport
+    print (r1, r2, r3, r4)
+  @
+
+  For benchmarks, multi-core parallel CSV\/NDJSON execution (@csvPar@,
+  @ndjsonPar@), rolling\/stateful scans, schema-typed hash joins (@⋈@, @⟕@),
+  nested JSON paths (@(.:)@, @zoom@), dictionary-encoded columnar batches
+  (@ColDictText@, @ColDictText8@), and streaming emitters, see the full README
+  on GitHub: <https://github.com/boarders/talos-query>.
 category:      Data, Streaming, Query
 license:       0BSD
 license-file:  LICENSE
 author:        Callan McGill
-maintainer:    Callan McGill <callan.mcgill@gmail.com>
+maintainer:    Callan McGill
 homepage:      https://github.com/boarders/talos-query
 bug-reports:   https://github.com/boarders/talos-query/issues
 tested-with:   GHC == 10.0.1
