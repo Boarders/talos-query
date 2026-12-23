@@ -4,21 +4,19 @@
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeOperators #-}
 
--- | Runnable showcase of @talos-query@ v2 inspired by:
---
--- * Mark Z. Danielewski's /House of Leaves/ (the Navidson House corridors that
---   measure 5\/16 of an inch larger on the inside than the outside, Zampano's
---   footnotes, and Johnny Truant's unreliable annotations),
--- * Jorge Luis Borges's /The Library of Babel/ (hexagonal galleries, catalog
---   joins, and canonical hex sets),
--- * F. William Lawvere's diagrammatic categorical composition (@≫@, @&&&@, @↓@).
+-- | Runnable examples for @talos-query@ covering CSV, NDJSON, Mealy scans,
+-- conditional optic setters, hash joins, nested JSON lenses, file streaming,
+-- and 128-bit SIMD @Word8@\/@Word32@ queries.
 module Main (main) where
 
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as M
+import qualified Data.Vector.Primitive as VP
 import System.Exit (exitFailure)
-import System.IO (IOMode(..), withBinaryFile)
+import System.IO (hClose)
+import System.IO.Temp (withSystemTempFile)
 import Talos.Query.Prelude
 
 --------------------------------------------------------------------------------
@@ -63,6 +61,13 @@ type BabelSighting =
   '[ "hex_id"    ::: Text
    , "librarian" ::: Text
    , "pages"     ::: Int64
+   ]
+
+-- | Compact in-memory columnar event schema using Word8 / Word32 SIMD lanes.
+type SensorEvent =
+  '[ "zone"   ::: Word8
+   , "sensor" ::: Word32
+   , "temp_c" ::: Double
    ]
 
 --------------------------------------------------------------------------------
@@ -114,10 +119,10 @@ must (Left e)  = putStrLn ("ERROR: " ++ show e) >> exitFailure
 
 main :: IO ()
 main = do
-  putStrLn "=== 1. House of Leaves: 5/16-Inch Spatial Anomaly & APL Subobject Split ==="
-  -- Schema evolves cleanly: #delta_ft (Double) and #impossible (Bool bitmask!)
-  -- come into scope downstream; `split` runs ONE pass for BOTH partitions
-  -- inside `by #hallway` using the zero-allocation RawKeyDict kernel!
+  putStrLn "=== 1. House of Leaves: 5/16-Inch Spatial Anomaly & Subobject Split ==="
+  -- Schema evolves at compile time: #delta_ft (Double) and #impossible (Bool mask)
+  -- come into scope downstream; `split` runs both partitions in a single pass
+  -- inside `by #hallway` using the dense RawKeyDict kernel.
   let anomalyQuery :: Query CorridorLog (M.Map Text ((Int, Maybe Double), (Int, Maybe Double)))
       anomalyQuery =
         from @CorridorLog
@@ -126,7 +131,7 @@ main = do
           ≫ by #hallway (split #impossible (count &&& mean #temp_c))
   print =<< must =<< run (csvBytes corridorCsv) anomalyQuery
 
-  putStrLn "\n=== 2. Fused Mealy Scans: Hallway Boundaries, Smoothed dTemp & Segmented Depth ==="
+  putStrLn "\n=== 2. Fused Mealy Scans & ParallelLookbehind (`csvPar` + `RunConfig`) ==="
   let scanQuery :: Query CorridorLog BS.ByteString
       scanQuery =
         from @CorridorLog
@@ -136,9 +141,16 @@ main = do
           ≫ toCsv [#hallway `as` "corridor", #explorer, #smooth_dT, #seg_steps]
   BS8.putStrLn =<< must =<< run (csvBytes corridorCsv) scanQuery
 
-  putStrLn "=== 3. Conditional Masked Optic Setters (↓ on Stage) & Zero-Copy Pass-Through ==="
-  -- Only rows where interior > exterior have #temp_c calibrated and #status tagged;
-  -- untouched columns stream out verbatim as raw CSV bytes, and #note is omitted!
+  let lookbehindQuery :: Query CorridorLog (Maybe Double)
+      lookbehindQuery =
+        from @CorridorLog
+          ≫ #smooth_dT ≔ #temp_c ⨟ diff ⨟ rollingMean 2
+          ≫ mean #smooth_dT
+      cfg = defaultRunConfig { rcBatchSize = 64, rcMaxThreads = Just 2, rcMinParallelBytes = 128 }
+  putStr ("Lookbehind parallelism = " ++ show (queryParallelism lookbehindQuery) ++ ", csvPar mean dTemp: ")
+  print =<< must =<< runWith cfg (csvPar corridorCsv) lookbehindQuery
+
+  putStrLn "\n=== 3. Conditional Masked Optic Setters (↓ on Stage) & Raw-Byte Pass-Through ==="
   let editQuery :: Query CorridorLog BS.ByteString
       editQuery =
         from @CorridorLog
@@ -153,17 +165,35 @@ main = do
           ≫ emitCsvAll
   BS8.putStrLn =<< must =<< run (csvBytes corridorCsv) editQuery
 
-  putStrLn "=== 4. Library of Babel: Schema-Typed Joins (⋈, ⟕) & Hash-Set Membership (∈) ==="
+  putStrLn "=== 4. Library of Babel: Schema-Typed Joins (⋈, ⟕, enrichWith/pick) & Hash-Set (∈) ==="
   catalog  <- must (indexCsv @HexCatalog #hex_id babelCatalogCsv)
   canonSet <- must (indexKeysCsv #hex_id babelCatalogCsv)
 
-  let babelJoinQuery :: Query BabelSighting (M.Map Text (Int, Maybe Double))
-      babelJoinQuery =
+  let babelInnerQuery :: Query BabelSighting (M.Map Text (Int, Maybe Double))
+      babelInnerQuery =
         from @BabelSighting
           ≫ #hex_id ⋈ catalog
           ≫ by #shelf (count &&& mean #coherent)
-  putStr "Inner join by #shelf (count, mean coherent): "
-  print =<< must =<< run (csvBytes babelSightingsCsv) babelJoinQuery
+  putStr "Inner join (⋈) by #shelf (count, mean coherent): "
+  print =<< must =<< run (csvBytes babelSightingsCsv) babelInnerQuery
+
+  let babelLeftQuery :: Query BabelSighting (M.Map Text (Int, Maybe Double))
+      babelLeftQuery =
+        from @BabelSighting
+          ≫ #hex_id ⟕ catalog
+          ≫ #shelf_lbl ≔ coalesceText "Uncataloged" #shelf
+          ≫ #coh_val   ≔ coalesceDouble 0.0 #coherent
+          ≫ by #shelf_lbl (count &&& mean #coh_val)
+  putStr "Left join (⟕) with coalesceText/coalesceDouble: "
+  print =<< must =<< run (csvBytes babelSightingsCsv) babelLeftQuery
+
+  let babelPickQuery :: Query BabelSighting (M.Map Text (Int, Maybe Double))
+      babelPickQuery =
+        from @BabelSighting
+          ≫ enrichWith #hex_id catalog (pick #shelf <+> pickAs #coherent #clarity)
+          ≫ by #shelf (count &&& mean #clarity)
+  putStr "Selective join (enrichWith + pick/pickAs): "
+  print =<< must =<< run (csvBytes babelSightingsCsv) babelPickQuery
 
   let babelSetQuery :: Query BabelSighting (Int, Int)
       babelSetQuery =
@@ -173,7 +203,6 @@ main = do
   print =<< must =<< run (csvBytes babelSightingsCsv) babelSetQuery
 
   putStrLn "\n=== 5. Nested JSON Footnotes: Path Stepping (.:) & Lens `zoom` ==="
-  -- Direct path stepping (#footnote .: #author)
   let footnoteAuthors :: Query FootnotedLog (M.Map Text (Int, Maybe Double))
       footnoteAuthors =
         from @FootnotedLog
@@ -182,7 +211,6 @@ main = do
   putStr "Reliable footnote authors via (.:): "
   print =<< must =<< run (ndjsonBytes corridorNdjson) footnoteAuthors
 
-  -- Focusing an entire sub-query into #footnote via `zoom`
   let zoomedFootnotes :: Query FootnotedLog (M.Map Text Int)
       zoomedFootnotes =
         from @FootnotedLog
@@ -198,7 +226,7 @@ main = do
           ≫ toNdjson ["hallway" .= text #hallway, "temp_c" .= double #temp_c]
   BS8.putStrLn =<< must =<< run (csvBytes corridorCsv) dynamicNdjson
 
-  putStrLn "=== 7. Plan-Time Config (`QueryPlan`) + Batch-Effectful Streaming (`SinkM`) ==="
+  putStrLn "=== 7. Plan-Time Config (`QueryPlan`), File Streaming (`csvFile`/`ndjsonFile`), & `SinkM` ==="
   let makePlan :: QueryPlan Double CorridorLog (M.Map Text Int)
       makePlan = askPlan $ \minDelta ->
         from @CorridorLog
@@ -207,11 +235,48 @@ main = do
   putStr "Plan-configured anomalies (delta > 100ft): "
   print =<< must =<< run (csvBytes corridorCsv) (runPlan 100.0 makePlan)
 
-  withBinaryFile "/tmp/talos_house_of_leaves.ndjson" WriteMode $ \h -> do
-    let streamOut :: QueryM IO CorridorLog Int
-        streamOut =
-          from @CorridorLog
-            ≫ keep (#interior_ft .> #exterior_ft)
-            ≫ writeNdjsonHandle h [#hallway, #explorer, #temp_c]
-    written <- must =<< runM (csvBytes corridorCsv) streamOut
-    putStrLn ("Streamed " ++ show written ++ " anomalous corridor rows directly to Handle!")
+  -- Stream CSV -> NDJSON and CSV -> CSV via temp files (cleaned up automatically)
+  withSystemTempFile "talos_corridors.csv" $ \inCsvPath hInCsv -> do
+    BS.hPut hInCsv corridorCsv
+    hClose hInCsv
+    withSystemTempFile "talos_out.ndjson" $ \outNdjPath hOutNdj -> do
+      seenRef <- newIORef (0 :: Int)
+      let streamNdj :: QueryM IO CorridorLog Int
+          streamNdj =
+            from @CorridorLog
+              ≫ keep (#interior_ft .> #exterior_ft)
+              ≫ tapBatchM (\bf -> modifyIORef' seenRef (+ maskCount (bfActive bf)))
+              ≫ writeNdjsonHandle hOutNdj [#hallway, #explorer, #temp_c]
+      written <- must =<< runM (csvFile inCsvPath) streamNdj
+      hClose hOutNdj
+      tapped <- readIORef seenRef
+      -- Read back the streamed NDJSON file with `ndjsonFile`.
+      reCount <- must =<< run (ndjsonFile outNdjPath) (fromAny ≫ count)
+      putStrLn ("csvFile -> writeNdjsonHandle: wrote " ++ show written
+                ++ " rows (tapped " ++ show tapped ++ ", ndjsonFile re-read " ++ show reCount ++ ")")
+
+    withSystemTempFile "talos_out.csv" $ \outCsvPath hOutCsv -> do
+      let streamCsv :: QueryM IO CorridorLog Int
+          streamCsv =
+            from @CorridorLog
+              ≫ keep (#temp_c .< 0.0)
+              ≫ writeCsvHandle hOutCsv [#hallway `as` "corridor", #temp_c]
+      written <- must =<< runM (csvFile inCsvPath) streamCsv
+      hClose hOutCsv
+      reMean <- must =<< run (csvFile outCsvPath) (fromAny ≫ mean (double #temp_c))
+      putStrLn ("csvFile -> writeCsvHandle: wrote " ++ show written
+                ++ " sub-zero rows (mean temp_c = " ++ show reMean ++ ")")
+
+  putStrLn "\n=== 8. 128-bit SIMD Word8/Word32 (`memSource`) & Dense 256-Slot `byWord8` ==="
+  let sensorBatch = memBatch 6
+        [ ("zone",   ColWord8  (VP.fromList [1, 1, 2, 2, 2, 3]))
+        , ("sensor", ColWord32 (VP.fromList [101, 205, 102, 309, 410, 512]))
+        , ("temp_c", ColDouble (VP.fromList [12.4, 9.1, -3.2, -6.8, -11.0, 14.0]))
+        ]
+      qSimd :: Query SensorEvent (M.Map Word8 Int, M.Map Word8 (Int, Maybe Double))
+      qSimd =
+        from @SensorEvent
+          ≫ keep (#zone .<= 2 ∧ #sensor .>= 100)
+          ≫ (countByWord8 #zone &&& byWord8 #zone (count &&& mean #temp_c))
+  putStr "Word8X16# + Word32X4# SIMD filter & dense byWord8: "
+  print =<< must =<< run (memSource [sensorBatch]) qSimd
