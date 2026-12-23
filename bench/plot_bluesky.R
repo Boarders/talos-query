@@ -116,7 +116,7 @@ p <- ggplot(df, aes(x = mb_s, y = row_key, fill = group)) +
   guides(fill = guide_legend(nrow = 2, byrow = TRUE)) +
   labs(
     title = "Bluesky Jetstream NDJSON Queries — Single-Core & Multi-Core Throughput",
-    subtitle = "60,000 events (28.4 MB NDJSON) • Apple Silicon M5 Max (18 cores) • GHC 10.0.1-rc1 (-O2) • Exact oracle parity verified",
+    subtitle = "60,000 events (28.4 MB NDJSON) • Apple Silicon M5 Max (18 cores) • GHC 10.0.1-rc1 (-O2)",
     x = "Throughput (MB/s, higher is better)",
     y = NULL
   ) +
